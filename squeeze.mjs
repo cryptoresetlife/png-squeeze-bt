@@ -386,6 +386,24 @@ export function screenForm(form, w, h) {
 
 // ---------------------------------------------------------------- main
 
+/**
+ * Marks for Up the rows that repeat the row above in at least `share` of their samples and are not one value
+ * throughout: under Up such a row is (nearly) all zeros, cheaper than a copy from a line's distance.
+ */
+function upRows(sm, stride, h, rows, share) {
+  const allow = Math.floor(stride * (1 - share));
+  for (let y = 1; y < h; y++) {
+    const o = y * stride;
+    let differ = 0;
+    let one = true;
+    for (let i = 0; i < stride && differ <= allow; i++) {
+      if (sm[o + i] !== sm[o + i - stride]) differ++;
+      if (sm[o + i] !== sm[o]) one = false;
+    }
+    if (differ <= allow && !one) rows[y] = 2;
+  }
+}
+
 /** Estimated milliseconds on the reference machine per counted unit of work: the budget's currency. */
 const MS = { call: 0.0466, inMB: 1.67, outKB: 0.083, unit: 1.6e-6, fixed: 40, perByte: 2.5e-5 };
 const zms = () => zwork.calls * MS.call + (zwork.in / 1e6) * MS.inMB + (zwork.out / 1e3) * MS.outKB;
@@ -442,8 +460,12 @@ export function squeezePrepared(prep, cfg = {}) {
   let levels = 0;
   // Palette indices of a flat image are best left unfiltered: no search there.
   const flat = forms.length === 1 && form.ct === 3 && cfg.flatBands !== true;
-  if (flat) rows.fill(0);
-  else {
+  if (flat) {
+    rows.fill(0);
+    // A row that repeats the row above it, and is not one colour throughout, is all zeros under Up: cheaper
+    // than copying the row from a line's distance.
+    if (cfg.exactUp !== false) upRows(form.s, stride, h, rows, cfg.upShare ?? 1);
+  } else {
     const bands = cfg.bands ?? [[64, 8], [16, 4], [4, 2]];
     // The filters a band may take: all five at the coarsest level; after it, those the plan already uses and the
     // whole-image screening's best few.
@@ -478,6 +500,7 @@ export function squeezePrepared(prep, cfg = {}) {
       tried = [0, 1, 2, 3, 4].filter((t) => top.includes(t) || plan.rows.includes(t) || before.rows.includes(t));
     }
     rows = plan.rows;
+    if (cfg.exactUpAll) upRows(form.s, stride, h, rows, 1);
     size = plan.size;
   }
   const bpp = form.bpp;
