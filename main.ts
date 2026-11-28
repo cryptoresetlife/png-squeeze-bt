@@ -12,14 +12,24 @@ const BUDGET = 10000;
 const ids = readdirSync(I).sort();
 const preps = ids.map((id) => prepare(readFileSync(join(I, id, 'image.png'))));
 let left = BUDGET;
-// An image's weight in the budget: a fixed part and its raw bytes.
-const weight = (p) => 1350000 + p.n * (p.noise > 0.1 ? 1.8 : 1);
+// A flat image's fixed claim on the budget (estimated milliseconds); the rest is shared by weight.
+const FLAT = 880;
+const weight = (p) => p.weight;
 let ahead = 0;
-for (const p of preps) ahead += weight(p);
-for (let k = 0; k < ids.length; k++) {
-  const { png, used } = squeezePrepared(preps[k], { share: (left * weight(preps[k])) / ahead });
+let flats = 0;
+for (const p of preps) {
+  ahead += weight(p);
+  if (weight(p) === 0) flats++;
+}
+const shareOf = (p) => (weight(p) === 0 ? Math.min(FLAT, left) : ((left - flats * FLAT) * weight(p)) / ahead);
+const spend = (p, used) => {
   left -= used;
-  ahead -= weight(preps[k]);
+  ahead -= weight(p);
+  if (weight(p) === 0) flats--;
+};
+for (let k = 0; k < ids.length; k++) {
+  const { png, used } = squeezePrepared(preps[k], { share: shareOf(preps[k]) });
+  spend(preps[k], used);
   preps[k] = null;
   mkdirSync(join(O, ids[k]), { recursive: true });
   writeFileSync(join(O, ids[k], 'image.png'), png);

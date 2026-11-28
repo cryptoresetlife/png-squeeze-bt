@@ -469,7 +469,11 @@ export function prepare(buf, cfg = {}) {
   const F4 = allFilters(f.s, w, h, f.bpp)[4];
   for (let k = 0; k < Math.floor(h / 8); k++) probe.set(F4.subarray(k * 8 * stride, (k * 8 + 1) * stride), k * stride);
   const noise = deflateSync(probe, { level: 1 }).length / probe.length;
-  return { w, h, forms, n: h * (stride + 1), pixels: rgba.length, noise };
+  // A flat image (one palette form) is cheap and gains the most from full effort: it has a fixed claim on the
+  // budget. The others weigh in by a fixed part and their raw bytes, a noisy one's counted heavier.
+  const lone = forms.length === 1 && forms[0].ct === 3;
+  const weight = lone ? 0 : 1350000 + h * (stride + 1) * (noise > 0.1 ? 1.8 : 1);
+  return { w, h, forms, n: h * (stride + 1), pixels: rgba.length, noise, weight };
 }
 
 /**
@@ -479,10 +483,12 @@ export function prepare(buf, cfg = {}) {
 export function squeezePrepared(prep, cfg = {}) {
   const { w, h, forms } = prep;
   const share = cfg.share ?? Infinity;
+  // How far the essential steps may overdraw the share.
+  const soft = cfg.soft ?? 1.3;
   const z0 = zms();
   const fixed = MS.fixed + prep.pixels * MS.perByte * (1 + forms.length);
   const used = () => fixed + zms() - z0;
-  ZL = prep.noise > (cfg.noisy ?? 0.1) ? (cfg.nl ?? 4) : 6;
+  ZL = prep.noise > (cfg.noisy ?? 0.1) ? (cfg.nl ?? 4) : (cfg.zl ?? 6);
   let pick = null;
   for (let fi = 0; fi < forms.length; fi++) {
     if (forms.length === 1 && forms[0].ct === 3) {
@@ -532,7 +538,9 @@ export function squeezePrepared(prep, cfg = {}) {
     let plan = { rows, size: zsize(assemble(F, rows, stride, 0, h)) };
     for (let li = 0; li < bands.length; li++) {
       const [band, tail] = bands[li];
-      if (used() + costOf(band, tail) + floor > share) break;
+      // The two coarse levels are the best-spent work there is: they may overdraw the share (the images after
+      // this one make it up), the finer ones may not.
+      if (used() + costOf(band, tail) + floor > (li < 2 ? share * soft : share)) break;
       const before = plan;
       plan = level(plan, band, tail);
       // The coarsest level again from the runner-up plan, where the share allows: band search keeps to the
@@ -576,6 +584,8 @@ export function squeezePrepared(prep, cfg = {}) {
     passMs = passWork * MS.unit;
     mfMs = (d.work - passWork) * MS.unit;
     const passes = (share - used() - d.work * MS.unit) / passMs;
+    // The first rungs of the ladder may overdraw the share too.
+    const lenient = (share * soft - used() - d.work * MS.unit) / passMs;
     const grainy = prep.noise > (cfg.grain ?? 0.04);
     // The ladder, cheapest first: re-splitting rounds (each a pass against the blocks' own statistics); for a
     // grainy image the second starting point as soon as one round is paid; at the top, a scouting step and a
@@ -586,10 +596,10 @@ export function squeezePrepared(prep, cfg = {}) {
     let rounds = 0;
     if (grainy) {
       if (passes >= 6.4) [scout, basin, iters, rounds] = [1, true, 1, passes >= 7.5 ? 3 : 2];
-      else if (passes >= 2) [basin, rounds] = [true, passes >= 4.2 ? 3 : passes >= 3.1 ? 2 : 1];
-      else if (passes >= 1.1) rounds = 1;
+      else if (lenient >= 2) [basin, rounds] = [true, passes >= 4.2 ? 3 : passes >= 3.1 ? 2 : 1];
+      else if (lenient >= 1.1) rounds = 1;
     } else if (passes >= 6.4) [scout, basin, iters, rounds] = [1, true, 1, passes >= 7.5 ? 3 : 2];
-    else rounds = passes >= 4.4 ? 4 : passes >= 3.3 ? 3 : passes >= 2.2 ? 2 : passes >= 1.1 ? 1 : 0;
+    else rounds = passes >= 4.4 ? 4 : passes >= 3.3 ? 3 : passes >= 2.2 ? 2 : lenient >= 1.1 ? 1 : 0;
     if (cfg.tier !== undefined) [scout, basin, iters, rounds] = cfg.tier;
     d.scout = scout;
     d.basins = basin ? [[0.5, 8, 6]] : [];
