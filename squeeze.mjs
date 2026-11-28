@@ -397,7 +397,14 @@ export function prepare(buf) {
   // or as grey samples.
   if (forms.length === 2) forms = [forms[0]];
   else if (forms.length === 3) forms = [forms[1], forms[2]];
-  return { w, h, forms, n: h * (w * forms[forms.length - 1].bpp + 1), pixels: rgba.length };
+  // How noisy the image is: the share of its bytes a fast deflate of every eighth Paeth row keeps.
+  const f = forms[forms.length - 1];
+  const stride = w * f.bpp;
+  const probe = new Uint8Array(Math.floor(h / 8) * stride);
+  const F4 = allFilters(f.s, w, h, f.bpp)[4];
+  for (let k = 0; k < Math.floor(h / 8); k++) probe.set(F4.subarray(k * 8 * stride, (k * 8 + 1) * stride), k * stride);
+  const noise = deflateSync(probe, { level: 1 }).length / probe.length;
+  return { w, h, forms, n: h * (stride + 1), pixels: rgba.length, noise };
 }
 
 /**
@@ -410,17 +417,7 @@ export function squeezePrepared(prep, cfg = {}) {
   const z0 = zms();
   const fixed = MS.fixed + prep.pixels * MS.perByte * (1 + forms.length);
   const used = () => fixed + zms() - z0;
-  {
-    // How noisy the image is: the share of its bytes a fast deflate of the Paeth rows keeps.
-    const f = forms[forms.length - 1];
-    const stride = w * f.bpp;
-    const probe = new Uint8Array(Math.floor(h / 8) * stride);
-    const F4 = allFilters(f.s, w, h, f.bpp)[4];
-    for (let k = 0; k < Math.floor(h / 8); k++) probe.set(F4.subarray(k * 8 * stride, (k * 8 + 1) * stride), k * stride);
-    const kept = deflateSync(probe, { level: 1 }).length / probe.length;
-    ZL = kept > (cfg.noisy ?? 0.1) ? (cfg.nl ?? 4) : 6;
-    if (cfg.log) cfg.log('noise share ' + kept.toFixed(4) + ' level ' + ZL);
-  }
+  ZL = prep.noise > (cfg.noisy ?? 0.1) ? (cfg.nl ?? 4) : 6;
   let pick = null;
   for (let fi = 0; fi < forms.length; fi++) {
     if (forms.length === 1 && forms[0].ct === 3) {
@@ -436,33 +433,61 @@ export function squeezePrepared(prep, cfg = {}) {
   const line = stride + 1;
   const n = h * line;
   // The least the final deflate of this image is expected to take.
-  const floor = 150 + (n / 1e6) * (cfg.floorMs ?? 400);
-  // Band refinement, coarse to fine, each level only while the share allows it.
+  const floor = 100 + (n / 1e6) * (cfg.floorMs ?? 250) * (ZL === 6 ? 1 : 1.6);
+  // Band refinement, coarse to fine, each level only while the share allows it; then once more from the
+  // runner-up plan when the share is ample, zlib choosing between the two results.
   let rows = pick.rows.slice();
-  let size = zsize(assemble(F, rows, stride, 0, h));
+  let size = Infinity;
   let levels = 0;
   // Palette indices of a flat image are best left unfiltered: no search there.
   const flat = forms.length === 1 && form.ct === 3;
   if (flat) rows.fill(0);
-  for (const [band, tail] of flat ? [] : cfg.bands ?? [[64, 8], [16, 4], [4, 2]]) {
-    const bandsN = Math.ceil(h / band);
-    const ahead = bandsN * 5 * MS.call + ((bandsN * 5 * (band + tail) * line + n) / 1e6) * MS.inMB * 1.3;
-    if (used() + ahead + floor > share) break;
-    const trial = rows.slice();
-    refineBands(F, trial, stride, h, band, tail);
-    const z = zsize(assemble(F, trial, stride, 0, h));
-    if (z < size) {
-      size = z;
-      rows = trial;
+  else {
+    const bands = cfg.bands ?? [[64, 8], [16, 4], [4, 2]];
+    const costOf = (band, tail) => {
+      const bandsN = Math.ceil(h / band);
+      return bandsN * 5 * MS.call + ((bandsN * 5 * (band + tail) * line + n) / 1e6) * MS.inMB * 1.3;
+    };
+    const refine = (start, spare) => {
+      let cur = start.slice();
+      let curSize = zsize(assemble(F, cur, stride, 0, h));
+      let done = 0;
+      for (const [band, tail] of bands) {
+        if (used() + costOf(band, tail) + spare > share) break;
+        const trial = cur.slice();
+        refineBands(F, trial, stride, h, band, tail);
+        const z = zsize(assemble(F, trial, stride, 0, h));
+        if (z < curSize) {
+          curSize = z;
+          cur = trial;
+        }
+        done++;
+      }
+      return { rows: cur, size: curSize, done };
+    };
+    const first = refine(pick.rows, floor);
+    rows = first.rows;
+    size = first.size;
+    levels = first.done;
+    let all = 0;
+    for (const [band, tail] of bands) all += costOf(band, tail);
+    // The second start must leave the deflate its full effort.
+    if ((cfg.starts ?? 2) > 1 && levels === bands.length && used() + all + (cfg.fullMs ?? 4.2) * floor <= share) {
+      const second = refine(pick.ranked[1].rows, floor);
+      if (cfg.log) cfg.log('starts: ' + size + ' and ' + second.size);
+      if (second.size < size) {
+        rows = second.rows;
+        size = second.size;
+      }
+      levels += second.done;
     }
-    levels++;
   }
   const bpp = form.bpp;
   const set = new Set([1, bpp, 2 * bpp, 3 * bpp, 4 * bpp]);
   for (let k = 1; k * line <= 32768; k++) for (const d of [k * line - bpp, k * line, k * line + bpp]) set.add(d);
   const probes = [...set].sort((x, y) => x - y);
   const raw = assemble(F, rows, stride, 0, h);
-  const cut = cfg.cut ?? (share - used() > 0.9 * floor ? 64 : 16);
+  const cut = cfg.cut ?? (share - used() > 1.3 * floor ? 64 : 16);
   const d = new Deflater(raw, cut, 0, probes);
   let tier = -1;
   d.chooseTier = (passWork) => {

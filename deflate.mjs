@@ -132,6 +132,7 @@ export class Deflater {
     this.llF = new Int32Array(288);
     this.dF = new Int32Array(30);
     this.unseen = 1;
+    this.prune = true;
     this.tune = true;
     this.resplit = 0;
     this.resplitIters = 1;
@@ -434,11 +435,26 @@ export class Deflater {
         }
         continue;
       }
+      // A match that reached here and could have run on makes a fresh start at the same distance pointless:
+      // the lengths it still covers are skipped.
+      let sameD = 0;
+      let reach = 0;
+      if (this.prune && i > bs && plen[i] > 1) {
+        sameD = pdist[i];
+        reach = 258 - plen[i];
+      }
       for (let k = k0; k < k1; k++) {
         let L = mlen[k];
         if (L > lim) L = lim;
         if (l > L) continue;
         const d = sufD[k - k0];
+        if (d === sameD) {
+          if (L <= reach) {
+            l = L + 1;
+            continue;
+          }
+          if (l <= reach) l = reach + 1;
+        }
         const base = c + sufC[k - k0];
         relax += L - l + 1;
         for (; l <= L; l++) {
