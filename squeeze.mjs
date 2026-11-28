@@ -1,6 +1,6 @@
 // The PNG squeezer: container, colour-type forms, row-filter search, and the final deflate.
 import { deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
-import { zopf } from './deflate.mjs';
+import { Deflater } from './deflate.mjs';
 
 // ---------------------------------------------------------------- PNG container
 
@@ -268,7 +268,15 @@ function minsumRows(F, stride, h) {
 
 // The zlib level every plan is weighed at: 6, or 1 for an image so noisy that zlib's match search buys nothing.
 let ZL = 6;
-const zsize = (raw) => deflateSync(raw, { level: ZL, memLevel: 9 }).length;
+/** What zlib has been asked to do so far: calls, bytes in, bytes out. The work budget is kept by these counts. */
+export const zwork = { calls: 0, in: 0, out: 0 };
+const zsize = (raw) => {
+  const size = deflateSync(raw, { level: ZL, memLevel: 9 }).length;
+  zwork.calls++;
+  zwork.in += raw.length;
+  zwork.out += size;
+  return size;
+};
 
 /**
  * Greedy band refinement: for each band of `band` rows, try each filter for the whole band and keep the one whose
@@ -294,6 +302,9 @@ export function refineBands(F, rows, stride, h, band, tail) {
       }
       const raw = assemble(F, rows, stride, y0, y2);
       const size = deflateSync(raw, dict === null ? { level: ZL, memLevel: 9 } : { level: ZL, memLevel: 9, dictionary: dict }).length;
+      zwork.calls++;
+      zwork.in += raw.length;
+      zwork.out += size;
       if (size < best) {
         best = size;
         bestT = t;
@@ -374,10 +385,31 @@ export function screenForm(form, w, h) {
 
 // ---------------------------------------------------------------- main
 
-export function squeeze(buf, cfg = {}) {
+/** Estimated milliseconds on the reference machine per counted unit of work: the budget's currency. */
+const MS = { call: 0.0466, inMB: 1.67, outKB: 0.083, unit: 1.6e-6, fixed: 40, perByte: 2.5e-5 };
+const zms = () => zwork.calls * MS.call + (zwork.in / 1e6) * MS.inMB + (zwork.out / 1e3) * MS.outKB;
+
+/** A screenshot's pixels and the forms it can be written in: {w, h, forms, n} with n its raw data's bytes. */
+export function prepare(buf) {
   const { w, h, rgba } = readPng(buf);
-  let pick = null;
-  const forms = formsOf(rgba, w, h);
+  let forms = formsOf(rgba, w, h);
+  // A colour image of few colours goes by the leading-colour palette alone; a grey one by the luminance palette
+  // or as grey samples.
+  if (forms.length === 2) forms = [forms[0]];
+  else if (forms.length === 3) forms = [forms[1], forms[2]];
+  return { w, h, forms, n: h * (w * forms[forms.length - 1].bpp + 1), pixels: rgba.length };
+}
+
+/**
+ * The image as the smallest PNG the work `share` (estimated milliseconds) allows. The effort of every stage is
+ * chosen from counted work alone, so two runs take the same choices. Returns {png, used}.
+ */
+export function squeezePrepared(prep, cfg = {}) {
+  const { w, h, forms } = prep;
+  const share = cfg.share ?? Infinity;
+  const z0 = zms();
+  const fixed = MS.fixed + prep.pixels * MS.perByte * (1 + forms.length);
+  const used = () => fixed + zms() - z0;
   {
     // How noisy the image is: the share of its bytes a fast deflate of the Paeth rows keeps.
     const f = forms[forms.length - 1];
@@ -385,54 +417,69 @@ export function squeeze(buf, cfg = {}) {
     const probe = new Uint8Array(Math.floor(h / 8) * stride);
     const F4 = allFilters(f.s, w, h, f.bpp)[4];
     for (let k = 0; k < Math.floor(h / 8); k++) probe.set(F4.subarray(k * 8 * stride, (k * 8 + 1) * stride), k * stride);
-    const share = deflateSync(probe, { level: 1 }).length / probe.length;
-    ZL = share > (cfg.noisy ?? 0.1) ? (cfg.nl ?? 4) : 6;
-    if (cfg.log) cfg.log('noise share ' + share.toFixed(4) + ' level ' + ZL);
+    const kept = deflateSync(probe, { level: 1 }).length / probe.length;
+    ZL = kept > (cfg.noisy ?? 0.1) ? (cfg.nl ?? 4) : 6;
+    if (cfg.log) cfg.log('noise share ' + kept.toFixed(4) + ' level ' + ZL);
   }
+  let pick = null;
   for (let fi = 0; fi < forms.length; fi++) {
+    if (forms.length === 1 && forms[0].ct === 3) {
+      pick = { form: forms[0], F: allFilters(forms[0].s, w, h, 1), stride: w, rows: new Uint8Array(h), size: 0, total: 0 };
+      break;
+    }
     if (cfg.form !== undefined && cfg.form !== fi && cfg.form < forms.length) continue;
     const r = screenForm(forms[fi], w, h);
     if (cfg.log) cfg.log('form ' + fi + ' ct ' + forms[fi].ct + ' zlib ' + r.total + ' rows ' + r.rows[0] + '..' + r.rows[h - 1]);
     if (pick === null || r.total < pick.total) pick = r;
   }
   const { form, F, stride } = pick;
-  // Band refinement from the best few whole-image plans; zlib picks among the results.
-  let rows = null;
-  let size = Infinity;
-  const starts = pick.ranked.slice(0, cfg.starts ?? 1);
-  for (const st of starts) {
-    let cur = st.rows.slice();
-    let curSize = zsize(assemble(F, cur, stride, 0, h));
-    for (const [band, tail] of cfg.bands ?? [[64, 8], [16, 4], [4, 2]]) {
-      const trial = cur.slice();
-      refineBands(F, trial, stride, h, band, tail);
-      const z = zsize(assemble(F, trial, stride, 0, h));
-      if (z < curSize) {
-        curSize = z;
-        cur = trial;
-      }
-    }
-    if (cfg.log) cfg.log('start ' + st.rows[0] + '/' + st.rows[h - 1] + ' -> zlib ' + curSize);
-    if (curSize < size) {
-      size = curSize;
-      rows = cur;
-    }
-  }
   const line = stride + 1;
+  const n = h * line;
+  // The least the final deflate of this image is expected to take.
+  const floor = 150 + (n / 1e6) * (cfg.floorMs ?? 400);
+  // Band refinement, coarse to fine, each level only while the share allows it.
+  let rows = pick.rows.slice();
+  let size = zsize(assemble(F, rows, stride, 0, h));
+  let levels = 0;
+  // Palette indices of a flat image are best left unfiltered: no search there.
+  const flat = forms.length === 1 && form.ct === 3;
+  if (flat) rows.fill(0);
+  for (const [band, tail] of flat ? [] : cfg.bands ?? [[64, 8], [16, 4], [4, 2]]) {
+    const bandsN = Math.ceil(h / band);
+    const ahead = bandsN * 5 * MS.call + ((bandsN * 5 * (band + tail) * line + n) / 1e6) * MS.inMB * 1.3;
+    if (used() + ahead + floor > share) break;
+    const trial = rows.slice();
+    refineBands(F, trial, stride, h, band, tail);
+    const z = zsize(assemble(F, trial, stride, 0, h));
+    if (z < size) {
+      size = z;
+      rows = trial;
+    }
+    levels++;
+  }
   const bpp = form.bpp;
   const set = new Set([1, bpp, 2 * bpp, 3 * bpp, 4 * bpp]);
   for (let k = 1; k * line <= 32768; k++) for (const d of [k * line - bpp, k * line, k * line + bpp]) set.add(d);
   const probes = [...set].sort((x, y) => x - y);
-  // A second plan by the row trellis, for forms whose rows are not palette indices; a quick parse of each decides.
-  const vit = cfg.vit ?? null;
-  if (vit && form.ct !== 3) {
-    const v = viterbiRows(F, stride, h, vit[0], vit[1], vit[2]);
-    const zv = zsize(assemble(F, v, stride, 0, h));
-    if (cfg.log) cfg.log('plans by zlib: bands ' + size + ' trellis ' + zv + ' ratio ' + (zv / size).toFixed(4));
-    // zlib's verdict is noisy: the trellis plan must win by a margin to be taken.
-    if (cfg.force === 'v' || (cfg.force !== 'a' && zv < size * (cfg.margin ?? 0.995))) rows = v;
-  }
   const raw = assemble(F, rows, stride, 0, h);
-  const idat = zopf(raw, { probes, hc: 0, cut: cfg.cut ?? 256, iters: cfg.iters ?? 2, pre: cfg.pre ?? 1 });
-  return writePng(w, h, form.ct, form.plte, form.trns, idat);
+  const cut = cfg.cut ?? (share - used() > 0.9 * floor ? 64 : 16);
+  const d = new Deflater(raw, cut, 0, probes);
+  let tier = -1;
+  d.chooseTier = (passWork) => {
+    // How many more passes over the data the share still pays for.
+    const left = share - used() - d.work * MS.unit;
+    const passes = left / (passWork * MS.unit);
+    tier = cfg.tier ?? (passes >= 7.5 ? 4 : passes >= 6.3 ? 3 : passes >= 5 ? 2 : passes >= 2.5 ? 1 : 0);
+    d.basins = tier >= 2 ? [[0.5, 8, 6]] : [];
+    d.resplit = tier === 4 ? 2 : tier === 3 ? 1 : 0;
+    return tier >= 1 ? 1 : 0;
+  };
+  const idat = d.compress(1, 1, 64);
+  const total = used() + d.work * MS.unit;
+  if (cfg.log) cfg.log('share ' + share.toFixed(0) + ' used ' + total.toFixed(0) + ' bands ' + levels + ' cut ' + cut + ' tier ' + tier);
+  return { png: writePng(w, h, form.ct, form.plte, form.trns, idat), used: total };
+}
+
+export function squeeze(buf, cfg = {}) {
+  return squeezePrepared(prepare(buf), cfg).png;
 }

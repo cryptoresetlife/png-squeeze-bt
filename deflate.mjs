@@ -24,6 +24,84 @@ export function blockBits(llF, dF) {
   return bits;
 }
 
+/**
+ * Counts smoothed so that their code lengths come in runs the header's run-length code writes cheaply: stretches
+ * of near-equal counts take their mean (after zopfli's OptimizeHuffmanForRle). Into out[0, n).
+ */
+function smoothed(freq, n, out) {
+  for (let i = 0; i < n; i++) out[i] = freq[i];
+  let length = n;
+  while (length > 0 && out[length - 1] === 0) length--;
+  if (length === 0) return;
+  const good = new Uint8Array(length);
+  let symbol = out[0];
+  let stride = 0;
+  for (let i = 0; i <= length; i++) {
+    if (i === length || out[i] !== symbol) {
+      if ((symbol === 0 && stride >= 5) || (symbol !== 0 && stride >= 7)) for (let k = 0; k < stride; k++) good[i - k - 1] = 1;
+      stride = 1;
+      if (i !== length) symbol = out[i];
+    } else stride++;
+  }
+  stride = 0;
+  let limit = out[0];
+  let sum = 0;
+  for (let i = 0; i <= length; i++) {
+    if (i === length || good[i] === 1 || Math.abs(out[i] - limit) >= 4) {
+      if (stride >= 4 || (stride >= 3 && sum === 0)) {
+        let count = Math.floor((sum + (stride >> 1)) / stride);
+        if (count < 1) count = 1;
+        if (sum === 0) count = 0;
+        for (let k = 0; k < stride; k++) out[i - k - 1] = count;
+      }
+      stride = 0;
+      sum = 0;
+      if (i < length - 3) limit = (out[i] + out[i + 1] + out[i + 2] + out[i + 3] + 2) >> 2;
+      else if (i < length) limit = out[i];
+      else limit = 0;
+    }
+    stride++;
+    if (i !== length) sum += out[i];
+  }
+}
+
+const smLL = new Int32Array(288);
+const smD = new Int32Array(30);
+const tryLL = new Uint8Array(288);
+const tryD = new Uint8Array(30);
+
+/** Bits of a dynamic block under given code lengths. */
+function bitsWith(llF, dF, ll, d) {
+  let bits = 3 + headerBits(ll, d);
+  for (let i = 0; i < 286; i++) bits += llF[i] * ll[i];
+  for (let s = 0; s < 29; s++) bits += llF[257 + s] * LEN_EBITS[s];
+  for (let s = 0; s < 30; s++) bits += dF[s] * (d[s] + DIST_EBITS[s]);
+  return bits;
+}
+
+/** The cheapest of the plain and the run-smoothed code lengths for a block, into ll and d; returns its bits. */
+function tunedLengths(llF, dF, ll, d) {
+  lengthsOf(llF, dF, ll, d);
+  let best = bitsWith(llF, dF, ll, d);
+  smoothed(llF, 286, smLL);
+  smoothed(dF, 30, smD);
+  for (let mode = 1; mode < 4; mode++) {
+    lengthsOf(mode & 1 ? smLL : llF, mode & 2 ? smD : dF, tryLL, tryD);
+    // A smoothed count of 0 for a symbol that occurs would leave it without a code.
+    let ok = true;
+    for (let i = 0; i < 286 && ok; i++) if (llF[i] > 0 && tryLL[i] === 0) ok = false;
+    for (let i = 0; i < 30 && ok; i++) if (dF[i] > 0 && tryD[i] === 0) ok = false;
+    if (!ok) continue;
+    const bits = bitsWith(llF, dF, tryLL, tryD);
+    if (bits < best) {
+      best = bits;
+      ll.set(tryLL);
+      d.set(tryD);
+    }
+  }
+  return best;
+}
+
 /** Bits of the same symbols in a fixed-Huffman block. */
 function fixedBits(llF, dF) {
   let bits = 3;
@@ -44,7 +122,7 @@ export class Deflater {
     this.raw = raw;
     const n = raw.length;
     this.n = n;
-    this.findMatches(cut, hcDepth, probes);
+    this.findMatches(cut, hcDepth, Int32Array.from(probes));
     this.cost = new Float64Array(n + 1);
     this.plen = new Uint16Array(n + 1);
     this.pdist = new Uint16Array(n + 1);
@@ -54,6 +132,9 @@ export class Deflater {
     this.llF = new Int32Array(288);
     this.dF = new Int32Array(30);
     this.unseen = 1;
+    this.tune = true;
+    this.resplit = 0;
+    this.resplitIters = 1;
     this.scout = 1;
     this.scoutNice = 128;
     this.nice = 999;
@@ -74,9 +155,9 @@ export class Deflater {
     let cap = Math.max(4096, n * 2);
     let mlen = new Uint16Array(cap);
     let mdist = new Uint16Array(cap);
+    let msym = new Uint8Array(cap);
     const tl = new Int32Array(4096);
     const td = new Int32Array(4096);
-    const bestOf = new Int32Array(30);
     const pe = new Int32Array(probes.length);
     const pm = new Uint8Array(probes.length);
     const np = probes.length;
@@ -96,6 +177,9 @@ export class Deflater {
         const b = new Uint16Array(cap);
         b.set(mdist);
         mdist = b;
+        const c = new Uint8Array(cap);
+        c.set(msym);
+        msym = c;
       }
       const maxLen = n - i < 258 ? n - i : 258;
       if (maxLen < 3) continue;
@@ -108,6 +192,7 @@ export class Deflater {
       if (i < runEnd - 258 && head[h] === i - align) {
         // Deep inside a run of one byte: the full match at distance 1 is the only one worth keeping.
         mlen[k] = 258;
+        msym[k] = 0;
         mdist[k++] = 1;
         const pair = ((i - align) & 65535) * 2;
         const cyc = i & 65535;
@@ -207,27 +292,34 @@ export class Deflater {
       }
       if (m === 0) continue;
       // Keep, for each distance symbol, the longest match (the nearest on a tie), ordered by length.
-      bestOf.fill(-1);
+      let cnt = 0;
       for (let a = 0; a < m; a++) {
         const d = td[a];
-        const s = d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)];
-        const o = bestOf[s];
-        if (o < 0 || tl[a] > tl[o] || (tl[a] === tl[o] && d < td[o])) bestOf[s] = a;
-      }
-      let cnt = 0;
-      for (let s = 0; s < 30; s++) {
-        const a = bestOf[s];
-        if (a < 0) continue;
-        let q = k + cnt;
         const l = tl[a];
-        const d = td[a];
+        const sy = d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)];
+        let q = k;
+        const e = k + cnt;
+        while (q < e && msym[q] !== sy) q++;
+        if (q < e) {
+          if (mlen[q] > l || (mlen[q] === l && mdist[q] <= d)) continue;
+          // Better than the one kept for this symbol: take that one out.
+          for (; q + 1 < e; q++) {
+            mlen[q] = mlen[q + 1];
+            mdist[q] = mdist[q + 1];
+            msym[q] = msym[q + 1];
+          }
+          cnt--;
+        }
+        q = k + cnt;
         while (q > k && (mlen[q - 1] > l || (mlen[q - 1] === l && mdist[q - 1] > d))) {
           mlen[q] = mlen[q - 1];
           mdist[q] = mdist[q - 1];
+          msym[q] = msym[q - 1];
           q--;
         }
         mlen[q] = l;
         mdist[q] = d;
+        msym[q] = sy;
         cnt++;
       }
       k += cnt;
@@ -238,6 +330,7 @@ export class Deflater {
     this.off = off;
     this.mlen = mlen;
     this.mdist = mdist;
+    this.msym = msym;
   }
 
   /** Costs before any statistics exist: literals by the bytes' own entropy, matches at flat prices. */
@@ -279,7 +372,7 @@ export class Deflater {
 
   /** Shortest path over [bs, be) under the current costs; returns the block {bs, be, n, lv, dv}. */
   parse(bs, be) {
-    const { raw, cost, plen, pdist, off, mlen, mdist, litC, lenC, distC, sufC, sufD, nice } = this;
+    const { raw, cost, plen, pdist, off, mlen, mdist, msym, litC, lenC, distC, sufC, sufD, nice } = this;
     cost.fill(Infinity, bs + 1, be + 1);
     cost[bs] = 0;
     let relax = 0;
@@ -300,7 +393,7 @@ export class Deflater {
         let bd = 0;
         for (let k = k1 - 1; k >= k0 && mlen[k] === 258; k--) {
           const d = mdist[k];
-          const x = distC[d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)]];
+          const x = distC[msym[k]];
           if (x <= bc) {
             bc = x;
             bd = d;
@@ -319,7 +412,7 @@ export class Deflater {
       let rd = 0;
       for (let k = k1 - 1; k >= k0; k--) {
         const d = mdist[k];
-        const x = distC[d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)]];
+        const x = distC[msym[k]];
         if (x <= run) {
           run = x;
           rd = d;
@@ -534,13 +627,45 @@ export class Deflater {
     const fullNice = this.nice;
     this.nice = this.scoutNice;
     this.defaultCosts();
+    const before = this.work;
     let g = this.parse(0, n);
+    // The first pass is the measure of what a pass costs: the caller picks the effort from it.
+    if (this.chooseTier) iters = this.chooseTier(this.work - before);
     for (let p = 1; p < pre; p++) {
       this.hist(g, 0, g.n, this.llF, this.dF);
       this.statCosts(this.llF, this.dF);
       g = this.parse(0, n);
     }
     this.nice = fullNice;
+    let blocks = this.cutUp(g, minSyms).map((first) => this.refine(first, iters));
+    // Again on the refined symbols: the cuts move to where the final statistics change, and each block follows.
+    for (let round = 0; round < this.resplit; round++) {
+      let total = 0;
+      let count = 0;
+      for (const blk of blocks) {
+        total += blk.bits;
+        count += blk.n;
+      }
+      const lv = new Uint16Array(count);
+      const dv = new Uint16Array(count);
+      let at = 0;
+      for (const blk of blocks) {
+        lv.set(blk.lv, at);
+        dv.set(blk.dv, at);
+        at += blk.n;
+      }
+      const again = this.cutUp({ bs: 0, be: n, n: count, lv, dv }, minSyms).map((first) => this.descend(first, this.resplitIters));
+      let t2 = 0;
+      for (const blk of again) t2 += blk.bits;
+      if (t2 >= total) break;
+      blocks = again;
+    }
+    return this.emit(blocks);
+  }
+
+  /** A parse cut into blocks at the splitter's points: each {bs, be, n, lv, dv} a view of the parse's symbols. */
+  cutUp(g, minSyms) {
+    const n = g.be;
     const cuts = [];
     {
       const gsz = Math.max(8, Math.ceil(g.n / 8192));
@@ -564,17 +689,13 @@ export class Deflater {
       }
     }
     bytesAt.push(n);
-    const blocks = [];
+    const out = [];
     for (let b = 0; b + 1 < bytesAt.length; b++) {
-      const bs = bytesAt[b];
-      const be = bytesAt[b + 1];
-      // Start from the global parse's symbols of this range.
-      const a = b === 0 ? 0 : cuts[b - 1];
+      const x = b === 0 ? 0 : cuts[b - 1];
       const e = b === cuts.length ? g.n : cuts[b];
-      const first = { bs, be, n: e - a, lv: g.lv.subarray(a, e), dv: g.dv.subarray(a, e) };
-      blocks.push(this.refine(first, iters));
+      out.push({ bs: bytesAt[b], be: bytesAt[b + 1], n: e - x, lv: g.lv.subarray(x, e), dv: g.dv.subarray(x, e) });
     }
-    return this.emit(blocks);
+    return out;
   }
 
   emit(blocks) {
@@ -589,7 +710,7 @@ export class Deflater {
     for (let bi = 0; bi < blocks.length; bi++) {
       const blk = blocks[bi];
       this.hist(blk, 0, blk.n, this.llF, this.dF);
-      const dyn = blockBits(this.llF, this.dF);
+      const dyn = this.tune ? tunedLengths(this.llF, this.dF, ll, d) : blockBits(this.llF, this.dF);
       const fix = fixedBits(this.llF, this.dF);
       w.put(bi === blocks.length - 1 ? 1 : 0, 1);
       if (fix <= dyn) {
@@ -598,7 +719,7 @@ export class Deflater {
         d.fill(5);
       } else {
         w.put(2, 2);
-        lengthsOf(this.llF, this.dF, ll, d);
+        if (!this.tune) lengthsOf(this.llF, this.dF, ll, d);
         headerBits(ll, d, w);
       }
       const lc = canonical(ll, 288);
@@ -642,5 +763,6 @@ export class Deflater {
 export function zopf(raw, opts = {}) {
   const d = new Deflater(raw, opts.cut ?? 64, opts.hc ?? 16, opts.probes ?? [1], opts.align ?? 1);
   if (opts.basins) d.basins = opts.basins;
+  if (opts.resplit !== undefined) d.resplit = opts.resplit;
   return d.compress(opts.iters ?? 4, opts.pre ?? 2, opts.minSyms ?? 64);
 }
