@@ -269,7 +269,7 @@ function minsumRows(F, stride, h) {
 // The zlib level every plan is weighed at: 6, or 1 for an image so noisy that zlib's match search buys nothing.
 let ZL = 6;
 /** Estimated milliseconds on the reference machine per counted unit of work: the budget's currency. */
-const MS = { call: 0.0466, inMB: 1.67, outKB: 0.083, inMBnoisy: 3.14, outKBnoisy: 0.021, unit: 1.6e-6, fixed: 40, perByte: 2.5e-5 };
+const MS = { call: 0.0466, inMB: 1.67, outKB: 0.083, inMBnoisy: 3.14, outKBnoisy: 0.021, unit: 1.6e-6, fixed: 30, perByte: 1.5e-5 };
 
 /** What zlib has been asked to do so far: calls, bytes in, bytes out. The work budget is kept by these counts. */
 export const zwork = { calls: 0, in: 0, out: 0, ms: 0 };
