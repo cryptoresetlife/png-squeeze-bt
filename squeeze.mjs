@@ -269,7 +269,7 @@ function minsumRows(F, stride, h) {
 // The zlib level every plan is weighed at: 6, or 1 for an image so noisy that zlib's match search buys nothing.
 let ZL = 6;
 /** Estimated milliseconds on the reference machine per counted unit of work: the budget's currency. */
-const MS = { call: 0.0466, inMB: 1.67, outKB: 0.083, outKBnoisy: 0.13, unit: 1.6e-6, fixed: 40, perByte: 2.5e-5 };
+const MS = { call: 0.0466, inMB: 1.67, outKB: 0.083, inMBnoisy: 3.14, outKBnoisy: 0.021, unit: 1.6e-6, fixed: 40, perByte: 2.5e-5 };
 
 /** What zlib has been asked to do so far: calls, bytes in, bytes out. The work budget is kept by these counts. */
 export const zwork = { calls: 0, in: 0, out: 0, ms: 0 };
@@ -278,7 +278,7 @@ const zsize = (raw) => {
   zwork.calls++;
   zwork.in += raw.length;
   zwork.out += size;
-  zwork.ms += MS.call + (raw.length / 1e6) * MS.inMB + (size / 1e3) * (ZL === 6 ? MS.outKB : MS.outKBnoisy);
+  zwork.ms += MS.call + (raw.length / 1e6) * (ZL === 6 ? MS.inMB : MS.inMBnoisy) + (size / 1e3) * (ZL === 6 ? MS.outKB : MS.outKBnoisy);
   return size;
 };
 
@@ -310,7 +310,7 @@ export function refineBands(F, rows, stride, h, band, tail, filters = [0, 1, 2, 
       zwork.calls++;
       zwork.in += raw.length;
       zwork.out += size;
-      zwork.ms += MS.call + (raw.length / 1e6) * MS.inMB + (size / 1e3) * (ZL === 6 ? MS.outKB : MS.outKBnoisy);
+      zwork.ms += MS.call + (raw.length / 1e6) * (ZL === 6 ? MS.inMB : MS.inMBnoisy) + (size / 1e3) * (ZL === 6 ? MS.outKB : MS.outKBnoisy);
       if (size < best) {
         best = size;
         bestT = t;
@@ -498,7 +498,7 @@ export function squeezePrepared(prep, cfg = {}) {
   const { w, h, forms } = prep;
   const share = cfg.share ?? Infinity;
   // A noisy image's counted deflate work runs slower than a clean one's.
-  const unit = MS.unit * (prep.noise > 0.1 ? 1.15 : 1);
+  const unit = MS.unit * (prep.noise > 0.16 ? 1.8 : prep.noise > 0.1 ? 1.5 : 1);
   // How far the essential steps may overdraw the share.
   const soft = cfg.soft ?? 1.3;
   const z0 = zms();
@@ -521,7 +521,9 @@ export function squeezePrepared(prep, cfg = {}) {
   const line = stride + 1;
   const n = h * line;
   // The least the final deflate of this image is expected to take.
-  const floor = 100 + (n / 1e6) * (prep.noise > (cfg.grain ?? 0.04) ? 330 : 220);
+  // For a noisy image that deflate includes the second starting point and two rounds: they buy more there than
+  // the band search does.
+  const floor = 100 + (n / 1e6) * (prep.noise > 0.1 ? cfg.noisyFloor ?? 520 : prep.noise > (cfg.grain ?? 0.04) ? 330 : 220);
   // Band refinement, coarse to fine, each level only while the share allows it; then once more from the
   // runner-up plan when the share is ample, zlib choosing between the two results.
   let rows = pick.rows.slice();
@@ -542,7 +544,7 @@ export function squeezePrepared(prep, cfg = {}) {
     const top = pick.ranked.filter((c) => c.fixed !== undefined).slice(0, cfg.nf ?? 2).map((c) => c.fixed);
     const costOf = (band, tail) => {
       const bandsN = Math.ceil(h / band);
-      return bandsN * tried.length * MS.call + ((bandsN * tried.length * (band + tail) * line + n) / 1e6) * MS.inMB * 1.3;
+      return bandsN * tried.length * MS.call + ((bandsN * tried.length * (band + tail) * line + n) / 1e6) * (ZL === 6 ? MS.inMB : MS.inMBnoisy) * 1.2;
     };
     /** One level of band refinement over a plan, kept only if zlib finds the whole image smaller. */
     const level = (plan, band, tail) => {
