@@ -1,0 +1,332 @@
+// The PNG squeezer: container, colour-type forms, row-filter search, and the final deflate.
+import { deflateSync, inflateSync } from 'node:zlib';
+import { zopf } from './deflate.mjs';
+
+// ---------------------------------------------------------------- PNG container
+
+const CRC = new Int32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  CRC[n] = c;
+}
+function crc32(b, s, e) {
+  let c = -1;
+  for (let i = s; i < e; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+export function writePng(w, h, ct, plte, trns, idat) {
+  const chunks = [];
+  const ihdr = new Uint8Array(13);
+  const dv = new DataView(ihdr.buffer);
+  dv.setUint32(0, w);
+  dv.setUint32(4, h);
+  ihdr[8] = 8;
+  ihdr[9] = ct;
+  chunks.push(['IHDR', ihdr]);
+  if (plte) chunks.push(['PLTE', plte]);
+  if (trns) chunks.push(['tRNS', trns]);
+  chunks.push(['IDAT', idat]);
+  chunks.push(['IEND', new Uint8Array(0)]);
+  let size = 8;
+  for (const c of chunks) size += 12 + c[1].length;
+  const out = new Uint8Array(size);
+  const v = new DataView(out.buffer);
+  out.set([137, 80, 78, 71, 13, 10, 26, 10], 0);
+  let at = 8;
+  for (const [t, d] of chunks) {
+    v.setUint32(at, d.length);
+    for (let i = 0; i < 4; i++) out[at + 4 + i] = t.charCodeAt(i);
+    out.set(d, at + 8);
+    v.setUint32(at + 8 + d.length, crc32(out, at + 4, at + 8 + d.length));
+    at += 12 + d.length;
+  }
+  return out;
+}
+
+/** Decode any PNG the contest's own decoder accepts into {w, h, rgba}. */
+export function readPng(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let at = 8;
+  let w = 0;
+  let h = 0;
+  let ct = 6;
+  let plte = null;
+  let trns = null;
+  const idat = [];
+  while (at < buf.length) {
+    const len = dv.getUint32(at);
+    const t = String.fromCharCode(buf[at + 4], buf[at + 5], buf[at + 6], buf[at + 7]);
+    const d = buf.subarray(at + 8, at + 8 + len);
+    if (t === 'IHDR') {
+      w = dv.getUint32(at + 8);
+      h = dv.getUint32(at + 12);
+      ct = buf[at + 17];
+    } else if (t === 'PLTE') plte = d;
+    else if (t === 'tRNS') trns = d;
+    else if (t === 'IDAT') idat.push(d);
+    at += 12 + len;
+  }
+  const raw = inflateSync(idat.length === 1 ? idat[0] : Buffer.concat(idat));
+  const bpp = ct === 0 || ct === 3 ? 1 : ct === 2 ? 3 : ct === 4 ? 2 : 4;
+  const stride = w * bpp;
+  const s = new Uint8Array(h * stride);
+  for (let y = 0; y < h; y++) {
+    const ft = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const o = y * stride;
+    for (let i = 0; i < stride; i++) {
+      const a = i >= bpp ? s[o + i - bpp] : 0;
+      const b = y > 0 ? s[o + i - stride] : 0;
+      const c = y > 0 && i >= bpp ? s[o + i - stride - bpp] : 0;
+      let p = 0;
+      if (ft === 1) p = a;
+      else if (ft === 2) p = b;
+      else if (ft === 3) p = (a + b) >> 1;
+      else if (ft === 4) {
+        const q = a + b - c;
+        const pa = Math.abs(q - a);
+        const pb = Math.abs(q - b);
+        const pc = Math.abs(q - c);
+        p = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      s[o + i] = raw[src + i] + p;
+    }
+  }
+  const n = w * h;
+  const rgba = new Uint8Array(n * 4);
+  if (ct === 6) rgba.set(s);
+  else
+    for (let i = 0; i < n; i++) {
+      const d = i * 4;
+      if (ct === 2) {
+        rgba[d] = s[i * 3];
+        rgba[d + 1] = s[i * 3 + 1];
+        rgba[d + 2] = s[i * 3 + 2];
+        rgba[d + 3] = trns && s[i * 3] === trns[1] && s[i * 3 + 1] === trns[3] && s[i * 3 + 2] === trns[5] ? 0 : 255;
+      } else if (ct === 0) {
+        rgba[d] = rgba[d + 1] = rgba[d + 2] = s[i];
+        rgba[d + 3] = trns && s[i] === trns[1] ? 0 : 255;
+      } else if (ct === 4) {
+        rgba[d] = rgba[d + 1] = rgba[d + 2] = s[i * 2];
+        rgba[d + 3] = s[i * 2 + 1];
+      } else {
+        const e = s[i];
+        rgba[d] = plte[e * 3];
+        rgba[d + 1] = plte[e * 3 + 1];
+        rgba[d + 2] = plte[e * 3 + 2];
+        rgba[d + 3] = trns && e < trns.length ? trns[e] : 255;
+      }
+    }
+  return { w, h, rgba };
+}
+
+// ---------------------------------------------------------------- forms (colour types)
+
+export function formsOf(rgba, w, h) {
+  const n = w * h;
+  const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, n);
+  let grey = true;
+  let opaque = true;
+  const counts = new Map();
+  let many = false;
+  for (let i = 0; i < n; i++) {
+    const d = i * 4;
+    if (rgba[d + 3] !== 255) opaque = false;
+    if (rgba[d] !== rgba[d + 1] || rgba[d] !== rgba[d + 2]) grey = false;
+    if (!many) {
+      const c = u32[i];
+      const k = counts.get(c);
+      if (k === undefined) {
+        if (counts.size === 256) many = true;
+        else counts.set(c, 1);
+      } else counts.set(c, k + 1);
+    }
+  }
+  const forms = [];
+  if (!many) {
+    const cols = [...counts.keys()].map((word) => {
+      const b = new Uint8Array(Uint32Array.of(word).buffer);
+      return { word, r: b[0], g: b[1], b: b[2], a: b[3], count: counts.get(word) };
+    });
+    const lum = (c) => 299 * c.r + 587 * c.g + 114 * c.b;
+    cols.sort((x, y) => {
+      const tx = x.a === 255 ? 1 : 0;
+      const ty = y.a === 255 ? 1 : 0;
+      if (tx !== ty) return tx - ty;
+      return lum(x) - lum(y) || x.a - y.a || x.word - y.word;
+    });
+    const index = new Map(cols.map((c, i) => [c.word, i]));
+    const plte = new Uint8Array(cols.length * 3);
+    let nt = 0;
+    cols.forEach((c, i) => {
+      plte[i * 3] = c.r;
+      plte[i * 3 + 1] = c.g;
+      plte[i * 3 + 2] = c.b;
+      if (c.a !== 255) nt = i + 1;
+    });
+    const trns = nt ? Uint8Array.from(cols.slice(0, nt), (c) => c.a) : null;
+    const s = new Uint8Array(n);
+    for (let i = 0; i < n; i++) s[i] = index.get(u32[i]);
+    forms.push({ ct: 3, bpp: 1, s, plte, trns, extra: 12 + plte.length + (trns ? 12 + trns.length : 0) });
+    if (!grey) return forms;
+  }
+  const ct = grey ? (opaque ? 0 : 4) : opaque ? 2 : 6;
+  const bpp = ct === 0 ? 1 : ct === 4 ? 2 : ct === 2 ? 3 : 4;
+  let s;
+  if (ct === 6) s = rgba;
+  else {
+    s = new Uint8Array(n * bpp);
+    for (let i = 0; i < n; i++) {
+      const d = i * 4;
+      if (ct === 0) s[i] = rgba[d];
+      else if (ct === 4) {
+        s[i * 2] = rgba[d];
+        s[i * 2 + 1] = rgba[d + 3];
+      } else {
+        s[i * 3] = rgba[d];
+        s[i * 3 + 1] = rgba[d + 1];
+        s[i * 3 + 2] = rgba[d + 2];
+      }
+    }
+  }
+  forms.push({ ct, bpp, s, plte: null, trns: null, extra: 0 });
+  return forms;
+}
+
+// ---------------------------------------------------------------- filters
+
+/** All five filterings of every row: F[t] is h rows of stride bytes. */
+export function allFilters(s, w, h, bpp) {
+  const stride = w * bpp;
+  const F = [s, new Uint8Array(h * stride), new Uint8Array(h * stride), new Uint8Array(h * stride), new Uint8Array(h * stride)];
+  const f1 = F[1];
+  const f2 = F[2];
+  const f3 = F[3];
+  const f4 = F[4];
+  for (let y = 0; y < h; y++) {
+    const o = y * stride;
+    for (let i = 0; i < stride; i++) {
+      const x = s[o + i];
+      const a = i >= bpp ? s[o + i - bpp] : 0;
+      const b = y > 0 ? s[o + i - stride] : 0;
+      const c = y > 0 && i >= bpp ? s[o + i - stride - bpp] : 0;
+      f1[o + i] = x - a;
+      f2[o + i] = x - b;
+      f3[o + i] = x - ((a + b) >> 1);
+      const q = a + b - c;
+      const pa = q > a ? q - a : a - q;
+      const pb = q > b ? q - b : b - q;
+      const pc = q > c ? q - c : c - q;
+      f4[o + i] = x - (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+    }
+  }
+  return F;
+}
+
+/** The raw PNG data of rows [y0, y1) with the filter types in `rows`. */
+export function assemble(F, rows, stride, y0, y1) {
+  const raw = new Uint8Array((y1 - y0) * (stride + 1));
+  for (let y = y0; y < y1; y++) {
+    const at = (y - y0) * (stride + 1);
+    raw[at] = rows[y];
+    raw.set(F[rows[y]].subarray(y * stride, (y + 1) * stride), at + 1);
+  }
+  return raw;
+}
+
+function minsumRows(F, stride, h) {
+  const rows = new Uint8Array(h);
+  for (let y = 0; y < h; y++) {
+    let best = Infinity;
+    for (let t = 0; t < 5; t++) {
+      const f = F[t];
+      let sum = 0;
+      for (let i = y * stride, e = i + stride; i < e; i++) {
+        const v = f[i];
+        sum += v < 128 ? v : 256 - v;
+      }
+      if (sum < best) {
+        best = sum;
+        rows[y] = t;
+      }
+    }
+  }
+  return rows;
+}
+
+const ZS = { level: 6, memLevel: 9 };
+const zsize = (raw) => deflateSync(raw, ZS).length;
+
+/**
+ * Greedy band refinement: for each band of `band` rows, try each filter for the whole band and keep the one whose
+ * deflate (primed with the 32 KiB before it, followed by `tail` rows after it) is smallest.
+ */
+function refineBands(F, rows, stride, h, band, tail) {
+  const line = stride + 1;
+  for (let y0 = 0; y0 < h; y0 += band) {
+    const y1 = Math.min(h, y0 + band);
+    const y2 = Math.min(h, y1 + tail);
+    const ctxRows = Math.min(y0, Math.ceil(32768 / line));
+    const ctx = ctxRows > 0 ? assemble(F, rows, stride, y0 - ctxRows, y0) : null;
+    const dict = ctx === null ? null : ctx.subarray(Math.max(0, ctx.length - 32768));
+    const keep = rows.slice(y0, y1);
+    let best = Infinity;
+    let bestT = -1;
+    for (let t = -1; t < 5; t++) {
+      if (t >= 0) {
+        let same = true;
+        for (let y = y0; y < y1; y++) if (keep[y - y0] !== t) same = false;
+        if (same) continue;
+        for (let y = y0; y < y1; y++) rows[y] = t;
+      }
+      const raw = assemble(F, rows, stride, y0, y2);
+      const size = deflateSync(raw, dict === null ? { level: 6, memLevel: 9 } : { level: 6, memLevel: 9, dictionary: dict }).length;
+      if (size < best) {
+        best = size;
+        bestT = t;
+      }
+      if (t >= 0) rows.set(keep, y0);
+    }
+    if (bestT >= 0) for (let y = y0; y < y1; y++) rows[y] = bestT;
+  }
+}
+
+export function bestRows(form, w, h, bands) {
+  const stride = w * form.bpp;
+  const F = allFilters(form.s, w, h, form.bpp);
+  let best = null;
+  const consider = (rows) => {
+    const raw = assemble(F, rows, stride, 0, h);
+    const size = zsize(raw);
+    if (best === null || size < best.size) best = { rows: rows.slice(), raw, size };
+  };
+  for (let t = 0; t < 5; t++) consider(new Uint8Array(h).fill(t));
+  consider(minsumRows(F, stride, h));
+  const rows = best.rows.slice();
+  for (const [band, tail] of bands) {
+    refineBands(F, rows, stride, h, band, tail);
+    consider(rows);
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- main
+
+export function squeeze(buf, cfg = {}) {
+  const { w, h, rgba } = readPng(buf);
+  let best = null;
+  for (const form of formsOf(rgba, w, h)) {
+    const r = bestRows(form, w, h, cfg.bands ?? [[16, 4], [2, 2]]);
+    const total = r.size + form.extra;
+    if (best === null || total < best.total) best = { form, raw: r.raw, total };
+  }
+  const line = best.raw.length / h;
+  const bpp = best.form.bpp;
+  const set = new Set([1, bpp, 2 * bpp, 3 * bpp, 4 * bpp]);
+  for (let k = 1; k * line <= 32768; k++) for (const d of [k * line - bpp, k * line, k * line + bpp]) set.add(d);
+  const probes = [...set].sort((a, b) => a - b);
+  const idat = zopf(best.raw, { probes, hc: 0, cut: cfg.cut ?? 24, iters: cfg.iters ?? 3, pre: cfg.pre ?? 2 });
+  return writePng(w, h, best.form.ct, best.form.plte, best.form.trns, idat);
+}
+

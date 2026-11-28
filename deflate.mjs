@@ -127,7 +127,14 @@ export class Deflater {
         hhead[h] = i;
       }
       // The binary tree: always updated, its matches the long ones.
-      {
+      if (full && head[h] === i - td[m - 1]) {
+        // The tree's root for this hash is the full match the probes found: take its place without a walk.
+        const pair = (head[h] & 65535) * 2;
+        const cyc = i & 65535;
+        son[cyc * 2] = son[pair];
+        son[cyc * 2 + 1] = son[pair + 1];
+        head[h] = i;
+      } else {
         let cur = head[h];
         head[h] = i;
         const cyc = i & 65535;
