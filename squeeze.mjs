@@ -1,5 +1,5 @@
 // The PNG squeezer: container, colour-type forms, row-filter search, and the final deflate.
-import { deflateSync, inflateSync } from 'node:zlib';
+import { deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
 import { zopf } from './deflate.mjs';
 
 // ---------------------------------------------------------------- PNG container
@@ -266,14 +266,15 @@ function minsumRows(F, stride, h) {
   return rows;
 }
 
-const ZS = { level: 6, memLevel: 9 };
-const zsize = (raw) => deflateSync(raw, ZS).length;
+// The zlib level every plan is weighed at: 6, or 1 for an image so noisy that zlib's match search buys nothing.
+let ZL = 6;
+const zsize = (raw) => deflateSync(raw, { level: ZL, memLevel: 9 }).length;
 
 /**
  * Greedy band refinement: for each band of `band` rows, try each filter for the whole band and keep the one whose
  * deflate (primed with the 32 KiB before it, followed by `tail` rows after it) is smallest.
  */
-function refineBands(F, rows, stride, h, band, tail) {
+export function refineBands(F, rows, stride, h, band, tail) {
   const line = stride + 1;
   for (let y0 = 0; y0 < h; y0 += band) {
     const y1 = Math.min(h, y0 + band);
@@ -292,7 +293,7 @@ function refineBands(F, rows, stride, h, band, tail) {
         for (let y = y0; y < y1; y++) rows[y] = t;
       }
       const raw = assemble(F, rows, stride, y0, y2);
-      const size = deflateSync(raw, dict === null ? { level: 6, memLevel: 9 } : { level: 6, memLevel: 9, dictionary: dict }).length;
+      const size = deflateSync(raw, dict === null ? { level: ZL, memLevel: 9 } : { level: ZL, memLevel: 9, dictionary: dict }).length;
       if (size < best) {
         best = size;
         bestT = t;
@@ -303,18 +304,72 @@ function refineBands(F, rows, stride, h, band, tail) {
   }
 }
 
+/**
+ * A filter plan by dynamic programming over the rows: the state is a row's filter, a step's cost the deflated bytes
+ * of the next row after the `keep` rows before it on the best path into that state.
+ */
+export function viterbiRows(F, stride, h, keep, level, fan = 5) {
+  const line = stride + 1;
+  const ctxLen = keep * line;
+  let ctx = [];
+  let cost = new Float64Array(5);
+  const back = new Uint8Array(h * 5);
+  const row = new Uint8Array(line);
+  for (let y = 0; y < h; y++) {
+    const nextCost = new Float64Array(5).fill(Infinity);
+    const nextCtx = [];
+    // A row is stepped to from its own filter and from the `fan` cheapest states so far.
+    const from = [0, 1, 2, 3, 4].sort((a, b) => cost[a] - cost[b] || a - b).slice(0, fan);
+    for (let t = 0; t < 5; t++) {
+      row[0] = t;
+      row.set(F[t].subarray(y * stride, (y + 1) * stride), 1);
+      let bestS = 0;
+      if (y === 0) nextCost[t] = deflateRawSync(row, { level, memLevel: 9 }).length;
+      else {
+        for (let p = 0; p < 5; p++) {
+          if (p !== t && !from.includes(p)) continue;
+          const c = cost[p] + deflateRawSync(row, { level, memLevel: 9, dictionary: ctx[p] }).length;
+          if (c < nextCost[t]) {
+            nextCost[t] = c;
+            bestS = p;
+          }
+        }
+      }
+      back[y * 5 + t] = bestS;
+      const prev = y === 0 ? null : ctx[bestS];
+      const have = prev === null ? 0 : prev.length;
+      const total = have + line > ctxLen ? ctxLen : have + line;
+      const nc = new Uint8Array(total);
+      if (have > 0) nc.set(prev.subarray(have - (total - line)), 0);
+      nc.set(row, total - line);
+      nextCtx.push(nc);
+    }
+    cost = nextCost;
+    ctx = nextCtx;
+  }
+  const rows = new Uint8Array(h);
+  let t = 0;
+  for (let k = 1; k < 5; k++) if (cost[k] < cost[t]) t = k;
+  for (let y = h - 1; y >= 0; y--) {
+    rows[y] = t;
+    t = back[y * 5 + t];
+  }
+  return rows;
+}
+
 /** The cheapest whole-image filter plan of a form by zlib: each fixed filter and the minimum-sum heuristic. */
 export function screenForm(form, w, h) {
   const stride = w * form.bpp;
   const F = allFilters(form.s, w, h, form.bpp);
-  let best = null;
+  const all = [];
   const consider = (rows) => {
-    const size = zsize(assemble(F, rows, stride, 0, h));
-    if (best === null || size < best.size) best = { rows, size };
+    all.push({ rows, size: zsize(assemble(F, rows, stride, 0, h)) });
   };
   for (let t = 0; t < 5; t++) consider(new Uint8Array(h).fill(t));
   consider(minsumRows(F, stride, h));
-  return { form, F, stride, rows: best.rows, size: best.size, total: best.size + form.extra };
+  all.sort((x, y) => x.size - y.size);
+  const best = all[0];
+  return { form, F, stride, rows: best.rows, size: best.size, total: best.size + form.extra, ranked: all };
 }
 
 // ---------------------------------------------------------------- main
@@ -323,6 +378,17 @@ export function squeeze(buf, cfg = {}) {
   const { w, h, rgba } = readPng(buf);
   let pick = null;
   const forms = formsOf(rgba, w, h);
+  {
+    // How noisy the image is: the share of its bytes a fast deflate of the Paeth rows keeps.
+    const f = forms[forms.length - 1];
+    const stride = w * f.bpp;
+    const probe = new Uint8Array(Math.floor(h / 8) * stride);
+    const F4 = allFilters(f.s, w, h, f.bpp)[4];
+    for (let k = 0; k < Math.floor(h / 8); k++) probe.set(F4.subarray(k * 8 * stride, (k * 8 + 1) * stride), k * stride);
+    const share = deflateSync(probe, { level: 1 }).length / probe.length;
+    ZL = share > (cfg.noisy ?? 0.1) ? (cfg.nl ?? 4) : 6;
+    if (cfg.log) cfg.log('noise share ' + share.toFixed(4) + ' level ' + ZL);
+  }
   for (let fi = 0; fi < forms.length; fi++) {
     if (cfg.form !== undefined && cfg.form !== fi && cfg.form < forms.length) continue;
     const r = screenForm(forms[fi], w, h);
@@ -330,23 +396,43 @@ export function squeeze(buf, cfg = {}) {
     if (pick === null || r.total < pick.total) pick = r;
   }
   const { form, F, stride } = pick;
-  let rows = pick.rows.slice();
-  let size = pick.size;
-  for (const [band, tail] of cfg.bands ?? [[64, 8], [16, 4], [4, 2]]) {
-    const trial = rows.slice();
-    refineBands(F, trial, stride, h, band, tail);
-    const z = zsize(assemble(F, trial, stride, 0, h));
-    if (z < size) {
-      size = z;
-      rows = trial;
+  // Band refinement from the best few whole-image plans; zlib picks among the results.
+  let rows = null;
+  let size = Infinity;
+  const starts = pick.ranked.slice(0, cfg.starts ?? 1);
+  for (const st of starts) {
+    let cur = st.rows.slice();
+    let curSize = zsize(assemble(F, cur, stride, 0, h));
+    for (const [band, tail] of cfg.bands ?? [[64, 8], [16, 4], [4, 2]]) {
+      const trial = cur.slice();
+      refineBands(F, trial, stride, h, band, tail);
+      const z = zsize(assemble(F, trial, stride, 0, h));
+      if (z < curSize) {
+        curSize = z;
+        cur = trial;
+      }
+    }
+    if (cfg.log) cfg.log('start ' + st.rows[0] + '/' + st.rows[h - 1] + ' -> zlib ' + curSize);
+    if (curSize < size) {
+      size = curSize;
+      rows = cur;
     }
   }
-  const raw = assemble(F, rows, stride, 0, h);
   const line = stride + 1;
   const bpp = form.bpp;
   const set = new Set([1, bpp, 2 * bpp, 3 * bpp, 4 * bpp]);
   for (let k = 1; k * line <= 32768; k++) for (const d of [k * line - bpp, k * line, k * line + bpp]) set.add(d);
-  const probes = [...set].sort((a, b) => a - b);
-  const idat = zopf(raw, { probes, hc: 0, cut: cfg.cut ?? 64, iters: cfg.iters ?? 3, pre: cfg.pre ?? 2 });
+  const probes = [...set].sort((x, y) => x - y);
+  // A second plan by the row trellis, for forms whose rows are not palette indices; a quick parse of each decides.
+  const vit = cfg.vit ?? null;
+  if (vit && form.ct !== 3) {
+    const v = viterbiRows(F, stride, h, vit[0], vit[1], vit[2]);
+    const zv = zsize(assemble(F, v, stride, 0, h));
+    if (cfg.log) cfg.log('plans by zlib: bands ' + size + ' trellis ' + zv + ' ratio ' + (zv / size).toFixed(4));
+    // zlib's verdict is noisy: the trellis plan must win by a margin to be taken.
+    if (cfg.force === 'v' || (cfg.force !== 'a' && zv < size * (cfg.margin ?? 0.995))) rows = v;
+  }
+  const raw = assemble(F, rows, stride, 0, h);
+  const idat = zopf(raw, { probes, hc: 0, cut: cfg.cut ?? 256, iters: cfg.iters ?? 2, pre: cfg.pre ?? 1 });
   return writePng(w, h, form.ct, form.plte, form.trns, idat);
 }

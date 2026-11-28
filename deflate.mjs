@@ -38,7 +38,9 @@ function fixedBits(llF, dF) {
 
 export class Deflater {
   /** raw: the bytes; cut: tree nodes visited a position; hcDepth: chain steps; probes: ascending fixed distances. */
-  constructor(raw, cut = 64, hcDepth = 16, probes = [1]) {
+  constructor(raw, cut = 64, hcDepth = 16, probes = [1], align = 1) {
+    this.work = 0;
+    this.align = align;
     this.raw = raw;
     const n = raw.length;
     this.n = n;
@@ -78,7 +80,11 @@ export class Deflater {
     const pe = new Int32Array(probes.length);
     const pm = new Uint8Array(probes.length);
     const np = probes.length;
+    const align = 1;
+    const hashLen = this.align;
     let k = 0;
+    let slow = 0;
+    let steps = 0;
     let runEnd = 0;
     for (let i = 0; i < n; i++) {
       off[i] = k;
@@ -93,12 +99,17 @@ export class Deflater {
       }
       const maxLen = n - i < 258 ? n - i : 258;
       if (maxLen < 3) continue;
-      const h = (Math.imul((raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2], 0x9e3779b1) >>> 16) & 0xffff;
-      if (i < runEnd - 258 && head[h] === i - 1) {
+      // One tree a hash and a phase within the pixel: its matches are whole pixels apart.
+      let h = Math.imul((raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2], 0x9e3779b1);
+      if (hashLen > 3 && maxLen >= hashLen) {
+        for (let q = 3; q < hashLen; q++) h = Math.imul(h ^ raw[i + q], 0x85ebca6b) + (h >>> 15);
+      }
+      h = (h >>> 16) & 0xffff;
+      if (i < runEnd - 258 && head[h] === i - align) {
         // Deep inside a run of one byte: the full match at distance 1 is the only one worth keeping.
         mlen[k] = 258;
         mdist[k++] = 1;
-        const pair = ((i - 1) & 65535) * 2;
+        const pair = ((i - align) & 65535) * 2;
         const cyc = i & 65535;
         son[cyc * 2] = son[pair];
         son[cyc * 2 + 1] = son[pair + 1];
@@ -113,6 +124,7 @@ export class Deflater {
       }
       let m = 0;
       let fullD = 0;
+      slow++;
       // Fixed distances: the pixels to the left and the rows above, each measured on its own.
       // pe[p] is how far the bytes are known to equal those d before them; pm[p] whether pe[p] itself differs.
       const lim = i + maxLen;
@@ -125,7 +137,9 @@ export class Deflater {
           pm[p] = 0;
         }
         if (pm[p] === 0) {
+          const e0 = e;
           while (e < lim && raw[e - d] === raw[e]) e++;
+          steps += (e - e0) >> 2;
           pe[p] = e;
           if (e < lim) pm[p] = 1;
         }
@@ -154,6 +168,7 @@ export class Deflater {
         let c = cut;
         for (;;) {
           const delta = i - cur;
+          steps++;
           if (cur < 0 || delta > 32768 || c-- === 0) {
             son[p0] = -1;
             son[p1] = -1;
@@ -162,8 +177,10 @@ export class Deflater {
           const pair = (cur & 65535) * 2;
           let l = len0 < len1 ? len0 : len1;
           if (raw[cur + l] === raw[i + l]) {
+            const l0 = l;
             l++;
             while (l < maxLen && raw[cur + l] === raw[i + l]) l++;
+            steps += (l - l0) >> 2;
             if (l > bl) {
               bl = l;
               tl[m] = l;
@@ -216,6 +233,8 @@ export class Deflater {
       k += cnt;
     }
     off[n] = k;
+    // Work done, in counted steps: what the budget is kept by.
+    this.work += n + slow * (8 + np) + steps * 4;
     this.off = off;
     this.mlen = mlen;
     this.mdist = mdist;
@@ -263,6 +282,7 @@ export class Deflater {
     const { raw, cost, plen, pdist, off, mlen, mdist, litC, lenC, distC, sufC, sufD, nice } = this;
     cost.fill(Infinity, bs + 1, be + 1);
     cost[bs] = 0;
+    let relax = 0;
     for (let i = bs; i < be; i++) {
       const c = cost[i];
       let nc = c + litC[raw[i]];
@@ -327,6 +347,7 @@ export class Deflater {
         if (l > L) continue;
         const d = sufD[k - k0];
         const base = c + sufC[k - k0];
+        relax += L - l + 1;
         for (; l <= L; l++) {
           nc = base + lenC[l];
           if (nc < cost[i + l]) {
@@ -337,6 +358,7 @@ export class Deflater {
         }
       }
     }
+    this.work += (be - bs) * 3 + (off[be] - off[bs]) * 2 + relax;
     let cnt = 0;
     for (let i = be; i > bs; i -= plen[i]) cnt++;
     const lv = new Uint16Array(cnt);
@@ -378,28 +400,61 @@ export class Deflater {
     return blockBits(this.llF, this.dF);
   }
 
-  /** Split points (symbol indices) of a parse, by recursive bisection on estimated block bits. */
-  split(blk, a, b, whole, out, minSyms) {
-    if (b - a < 2 * minSyms) return;
+  /** Cumulative histograms of a parse at every `g` symbols, so any chunk range is priced without a recount. */
+  prefix(blk, g) {
+    const chunks = Math.ceil(blk.n / g);
+    const pre = new Int32Array((chunks + 1) * 316);
+    const { lv, dv } = blk;
+    for (let c = 0; c < chunks; c++) {
+      const o = (c + 1) * 316;
+      pre.copyWithin(o, o - 316, o);
+      const e = Math.min(blk.n, (c + 1) * g);
+      for (let i = c * g; i < e; i++) {
+        const d = dv[i];
+        if (d === 0) pre[o + lv[i]]++;
+        else {
+          pre[o + LEN_SYM[lv[i]]]++;
+          pre[o + 286 + (d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)])]++;
+        }
+      }
+    }
+    this.pre = pre;
+    this.chunks = chunks;
+  }
+
+  /** Bits of the block of chunks [ca, cb). */
+  chunkBits(ca, cb) {
+    const { pre, llF, dF } = this;
+    const x = ca * 316;
+    const y = cb * 316;
+    for (let i = 0; i < 286; i++) llF[i] = pre[y + i] - pre[x + i];
+    for (let i = 0; i < 30; i++) dF[i] = pre[y + 286 + i] - pre[x + 286 + i];
+    llF[256] = 1;
+    return blockBits(llF, dF);
+  }
+
+  /** Split points (chunk indices) by recursive bisection on block bits, each side at least `min` chunks. */
+  split(a, b, whole, out, min) {
+    if (b - a < 2 * min) return;
     // Sample-and-narrow search for the cheapest split.
-    let lo = a + minSyms;
-    let hi = b - minSyms;
+    let lo = a + min;
+    let hi = b - min;
     let bestP = -1;
     let bestC = Infinity;
     let cl = 0;
     let cr = 0;
     for (;;) {
       const span = hi - lo;
-      if (span <= 0) break;
+      if (span < 0) break;
       const steps = span < 9 ? span : 9;
       let roundP = -1;
       let roundC = Infinity;
       let rl = 0;
       let rr = 0;
       for (let s = 0; s <= steps; s++) {
-        const p = lo + Math.floor((span * s) / steps);
-        const l = this.rangeBits(blk, a, p);
-        const r = this.rangeBits(blk, p, b);
+        const p = steps === 0 ? lo : lo + Math.floor((span * s) / steps);
+        const l = this.chunkBits(a, p);
+        const r = this.chunkBits(p, b);
         if (l + r < roundC) {
           roundC = l + r;
           roundP = p;
@@ -415,13 +470,13 @@ export class Deflater {
       }
       if (span <= 9) break;
       const step = Math.floor(span / steps);
-      lo = Math.max(a + minSyms, roundP - step);
-      hi = Math.min(b - minSyms, roundP + step);
+      lo = Math.max(a + min, roundP - step);
+      hi = Math.min(b - min, roundP + step);
     }
     if (bestP < 0 || bestC >= whole) return;
-    this.split(blk, a, bestP, cl, out, minSyms);
+    this.split(a, bestP, cl, out, min);
     out.push(bestP);
-    this.split(blk, bestP, b, cr, out, minSyms);
+    this.split(bestP, b, cr, out, min);
   }
 
   /** Flat-priced matches against literals priced by the entropy of bytes [bs, be). */
@@ -487,8 +542,14 @@ export class Deflater {
     }
     this.nice = fullNice;
     const cuts = [];
-    if (this.force) for (let b = 1; b < this.force; b++) cuts.push(Math.floor((g.n * b) / this.force));
-    else this.split(g, 0, g.n, this.rangeBits(g, 0, g.n), cuts, minSyms);
+    {
+      const gsz = Math.max(8, Math.ceil(g.n / 8192));
+      this.prefix(g, gsz);
+      const cc = [];
+      this.split(0, this.chunks, this.chunkBits(0, this.chunks), cc, Math.max(1, Math.ceil(minSyms / gsz)));
+      for (const c of cc) cuts.push(c * gsz);
+      this.pre = null;
+    }
     // Symbol cuts to byte cuts.
     const bytesAt = [0];
     {
@@ -579,6 +640,7 @@ export class Deflater {
 }
 
 export function zopf(raw, opts = {}) {
-  const d = new Deflater(raw, opts.cut ?? 64, opts.hc ?? 16, opts.probes ?? [1]);
+  const d = new Deflater(raw, opts.cut ?? 64, opts.hc ?? 16, opts.probes ?? [1], opts.align ?? 1);
+  if (opts.basins) d.basins = opts.basins;
   return d.compress(opts.iters ?? 4, opts.pre ?? 2, opts.minSyms ?? 64);
 }
