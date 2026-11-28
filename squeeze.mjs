@@ -584,9 +584,14 @@ export function squeezePrepared(prep, cfg = {}) {
     size = plan.size;
   }
   const bpp = form.bpp;
-  const set = new Set([1, bpp, 2 * bpp, 3 * bpp, 4 * bpp]);
-  // The rows above: the nearest two with their neighbours a pixel either side, the farther ones straight up.
-  for (let k = 1; k * line <= 32768; k++) for (const d of k <= 2 ? [k * line - bpp, k * line, k * line + bpp] : [k * line]) set.add(d);
+  // The fixed distances the match finder always tries. A grainy image gets the few that matter there (the pixel
+  // to the left, the row above and its neighbours): far rows only breed chance matches in it. A clean one also
+  // gets the pixels further left, the second row above with its neighbours, and every farther row straight up.
+  const set = new Set([1, bpp, line - bpp, line, line + bpp]);
+  if (!(prep.noise > (cfg.grain ?? 0.04)) || cfg.probes === 'all') {
+    for (const d of [2 * bpp, 3 * bpp, 4 * bpp, 2 * line - bpp, 2 * line + bpp]) set.add(d);
+    for (let k = 2; k * line <= 32768; k++) set.add(k * line);
+  }
   const probes = [...set].sort((x, y) => x - y);
   const raw = assemble(F, rows, stride, 0, h);
   // The five filterings are done with: let them go before the deflate takes its own memory.
