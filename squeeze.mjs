@@ -282,7 +282,7 @@ const zsize = (raw) => {
  * Greedy band refinement: for each band of `band` rows, try each filter for the whole band and keep the one whose
  * deflate (primed with the 32 KiB before it, followed by `tail` rows after it) is smallest.
  */
-export function refineBands(F, rows, stride, h, band, tail) {
+export function refineBands(F, rows, stride, h, band, tail, filters = [0, 1, 2, 3, 4]) {
   const line = stride + 1;
   for (let y0 = 0; y0 < h; y0 += band) {
     const y1 = Math.min(h, y0 + band);
@@ -293,7 +293,8 @@ export function refineBands(F, rows, stride, h, band, tail) {
     const keep = rows.slice(y0, y1);
     let best = Infinity;
     let bestT = -1;
-    for (let t = -1; t < 5; t++) {
+    for (let fi = -1; fi < filters.length; fi++) {
+      const t = fi < 0 ? -1 : filters[fi];
       if (t >= 0) {
         let same = true;
         for (let y = y0; y < y1; y++) if (keep[y - y0] !== t) same = false;
@@ -373,11 +374,11 @@ export function screenForm(form, w, h) {
   const stride = w * form.bpp;
   const F = allFilters(form.s, w, h, form.bpp);
   const all = [];
-  const consider = (rows) => {
-    all.push({ rows, size: zsize(assemble(F, rows, stride, 0, h)) });
+  const consider = (rows, fixed) => {
+    all.push({ rows, size: zsize(assemble(F, rows, stride, 0, h)), fixed });
   };
-  for (let t = 0; t < 5; t++) consider(new Uint8Array(h).fill(t));
-  consider(minsumRows(F, stride, h));
+  for (let t = 0; t < 5; t++) consider(new Uint8Array(h).fill(t), t);
+  consider(minsumRows(F, stride, h), undefined);
   all.sort((x, y) => x.size - y.size);
   const best = all[0];
   return { form, F, stride, rows: best.rows, size: best.size, total: best.size + form.extra, ranked: all };
@@ -433,7 +434,7 @@ export function squeezePrepared(prep, cfg = {}) {
   const line = stride + 1;
   const n = h * line;
   // The least the final deflate of this image is expected to take.
-  const floor = 100 + (n / 1e6) * (cfg.floorMs ?? 250) * (ZL === 6 ? 1 : 1.6);
+  const floor = 100 + (n / 1e6) * (prep.noise > (cfg.grain ?? 0.04) ? 330 : 220);
   // Band refinement, coarse to fine, each level only while the share allows it; then once more from the
   // runner-up plan when the share is ample, zlib choosing between the two results.
   let rows = pick.rows.slice();
@@ -444,9 +445,13 @@ export function squeezePrepared(prep, cfg = {}) {
   if (flat) rows.fill(0);
   else {
     const bands = cfg.bands ?? [[64, 8], [16, 4], [4, 2]];
+    // The filters a band may take: all five at the coarsest level; after it, those the plan already uses and the
+    // whole-image screening's best few.
+    let tried = [0, 1, 2, 3, 4];
+    const top = pick.ranked.filter((c) => c.fixed !== undefined).slice(0, cfg.nf ?? 2).map((c) => c.fixed);
     const costOf = (band, tail) => {
       const bandsN = Math.ceil(h / band);
-      return bandsN * 5 * MS.call + ((bandsN * 5 * (band + tail) * line + n) / 1e6) * MS.inMB * 1.3;
+      return bandsN * tried.length * MS.call + ((bandsN * tried.length * (band + tail) * line + n) / 1e6) * MS.inMB * 1.3;
     };
     const refine = (start, spare) => {
       let cur = start.slice();
@@ -455,7 +460,8 @@ export function squeezePrepared(prep, cfg = {}) {
       for (const [band, tail] of bands) {
         if (used() + costOf(band, tail) + spare > share) break;
         const trial = cur.slice();
-        refineBands(F, trial, stride, h, band, tail);
+        refineBands(F, trial, stride, h, band, tail, tried);
+        tried = [0, 1, 2, 3, 4].filter((t) => top.includes(t) || trial.includes(t) || cur.includes(t));
         const z = zsize(assemble(F, trial, stride, 0, h));
         if (z < curSize) {
           curSize = z;
@@ -488,17 +494,41 @@ export function squeezePrepared(prep, cfg = {}) {
   for (let k = 1; k * line <= 32768; k++) for (const d of k <= 2 ? [k * line - bpp, k * line, k * line + bpp] : [k * line]) set.add(d);
   const probes = [...set].sort((x, y) => x - y);
   const raw = assemble(F, rows, stride, 0, h);
-  const cut = cfg.cut ?? (share - used() > 1.3 * floor ? 64 : 16);
+  const cut = cfg.cut ?? (share - used() > 0.6 * floor ? 64 : 24);
   const d = new Deflater(raw, cut, 0, probes);
-  let tier = -1;
+  let tier = '';
+  let mfMs = 0;
+  let passMs = 0;
   d.chooseTier = (passWork) => {
-    // How many more passes over the data the share still pays for.
-    const left = share - used() - d.work * MS.unit;
-    const passes = left / (passWork * MS.unit);
-    tier = cfg.tier ?? (passes >= 7.5 ? 4 : passes >= 6.3 ? 3 : passes >= 5 ? 2 : passes >= 2.5 ? 1 : 0);
-    d.basins = tier >= 2 ? [[0.5, 8, 6]] : [];
-    d.resplit = tier === 4 ? 2 : tier === 3 ? 1 : 0;
-    return tier >= 1 ? 1 : 0;
+    // How many more passes over the data the share still pays for, and what they are best spent on: a step
+    // against the block's own statistics first; for a grainy image the second starting point next; then
+    // re-splitting rounds; for a clean image the second starting point last.
+    passMs = passWork * MS.unit;
+    mfMs = (d.work - passWork) * MS.unit;
+    const passes = (share - used() - d.work * MS.unit) / passMs;
+    const grainy = prep.noise > (cfg.grain ?? 0.04);
+    let need = 1;
+    let iters = 0;
+    let basin = false;
+    let rounds = 0;
+    if (passes >= need + 1) {
+      iters = 1;
+      need += 1;
+    }
+    if (grainy && passes >= need + 2) {
+      basin = true;
+      need += 2;
+    }
+    while (rounds < 2 && passes >= need + 1.25) {
+      rounds++;
+      need += 1.25;
+    }
+    if (!grainy && passes >= need + 2) basin = true;
+    if (cfg.tier !== undefined) [iters, basin, rounds] = cfg.tier;
+    d.basins = basin ? [[0.5, 8, 6]] : [];
+    d.resplit = rounds;
+    tier = '' + iters + (basin ? 'b' : '-') + rounds;
+    return iters;
   };
   let idat = d.compress(1, 1, 64);
   // Never trust a stream unread: if it does not inflate to the very bytes, zlib's own takes its place.
@@ -511,7 +541,7 @@ export function squeezePrepared(prep, cfg = {}) {
   }
   if (!sound) idat = deflateSync(raw, { level: 9, memLevel: 9 });
   const total = used() + d.work * MS.unit;
-  if (cfg.log) cfg.log('share ' + share.toFixed(0) + ' used ' + total.toFixed(0) + ' bands ' + levels + ' cut ' + cut + ' tier ' + tier);
+  if (cfg.log) cfg.log('share ' + share.toFixed(0) + ' used ' + total.toFixed(0) + ' bands ' + levels + ' cut ' + cut + ' tier ' + tier + ' mf ' + mfMs.toFixed(0) + ' pass ' + passMs.toFixed(0) + ' nMB ' + (n / 1e6).toFixed(2));
   return { png: writePng(w, h, form.ct, form.plte, form.trns, idat), used: total };
 }
 

@@ -116,7 +116,9 @@ function fixedBits(llF, dF) {
 
 export class Deflater {
   /** raw: the bytes; cut: tree nodes visited a position; hcDepth: chain steps; probes: ascending fixed distances. */
-  constructor(raw, cut = 64, hcDepth = 16, probes = [1], align = 1) {
+  constructor(raw, cut = 64, hcDepth = 16, probes = [1], align = 1, skipFull = true) {
+    this.skipFull = skipFull;
+    this.skipLen = Deflater.skipLen ?? 9999;
     this.work = 0;
     this.align = align;
     this.raw = raw;
@@ -162,6 +164,8 @@ export class Deflater {
     const pe = new Int32Array(probes.length);
     const pm = new Uint8Array(probes.length);
     const np = probes.length;
+    const skipFull = this.skipFull;
+    const skipLen = this.skipLen;
     const align = 1;
     const hashLen = this.align;
     let k = 0;
@@ -210,6 +214,7 @@ export class Deflater {
       }
       let m = 0;
       let fullD = 0;
+      let longD = 0;
       slow++;
       // Fixed distances: the pixels to the left and the rows above, each measured on its own.
       // pe[p] is how far the bytes are known to equal those d before them; pm[p] whether pe[p] itself differs.
@@ -234,6 +239,7 @@ export class Deflater {
         tl[m] = l;
         td[m++] = d;
         if (l >= maxLen && fullD === 0) fullD = d;
+        if (l >= skipLen) longD = d;
       }
       if (fullD !== 0 && head[h] === i - fullD) {
         // The root of the tree for this hash is a full match the probes found: take its place without a walk.
@@ -242,6 +248,8 @@ export class Deflater {
         son[cyc * 2] = son[pair];
         son[cyc * 2 + 1] = son[pair + 1];
         head[h] = i;
+      } else if ((fullD !== 0 || longD !== 0) && skipFull) {
+        // A full-length copy of the rows above: the tree learns nothing it needs from this position.
       } else {
         let cur = head[h];
         head[h] = i;
