@@ -500,7 +500,8 @@ export function squeezePrepared(prep, cfg = {}) {
     if (cfg.log) cfg.log('form ' + fi + ' ct ' + forms[fi].ct + ' zlib ' + r.total + ' rows ' + r.rows[0] + '..' + r.rows[h - 1]);
     if (pick === null || r.total < pick.total) pick = r;
   }
-  const { form, F, stride } = pick;
+  const { form, stride } = pick;
+  let F = pick.F;
   const line = stride + 1;
   const n = h * line;
   // The least the final deflate of this image is expected to take.
@@ -570,6 +571,9 @@ export function squeezePrepared(prep, cfg = {}) {
   for (let k = 1; k * line <= 32768; k++) for (const d of k <= 2 ? [k * line - bpp, k * line, k * line + bpp] : [k * line]) set.add(d);
   const probes = [...set].sort((x, y) => x - y);
   const raw = assemble(F, rows, stride, 0, h);
+  // The five filterings are done with: let them go before the deflate takes its own memory.
+  F = null;
+  pick = null;
   const cut = cfg.cut ?? (share - used() > 0.6 * floor ? 64 : 24);
   // Under a full-length copy of the rows above, the tree is left alone for images of whole-pixel bytes (it keeps
   // older sources within reach); for one-byte pixels every position is kept.
