@@ -584,11 +584,12 @@ export function squeezePrepared(prep, cfg = {}) {
     size = plan.size;
   }
   const bpp = form.bpp;
-  // The fixed distances the match finder always tries. A grainy image gets the few that matter there (the pixel
-  // to the left, the row above and its neighbours): far rows only breed chance matches in it. A clean one also
-  // gets the pixels further left, the second row above with its neighbours, and every farther row straight up.
+  // The fixed distances the match finder always tries: the pixel to the left, the row above and its neighbours.
+  // A flat image (one palette form, clean: its rows repeat far up) also gets the pixels further left, the second row
+  // above with its neighbours, and every farther row straight up; elsewhere those breed more chance matches
+  // than they are worth.
   const set = new Set([1, bpp, line - bpp, line, line + bpp]);
-  if (!(prep.noise > (cfg.grain ?? 0.04)) || cfg.probes === 'all') {
+  if (cfg.probes === 'all' || (cfg.probes !== 'few' && forms.length === 1 && form.ct === 3 && !(prep.noise > (cfg.grain ?? 0.04)))) {
     for (const d of [2 * bpp, 3 * bpp, 4 * bpp, 2 * line - bpp, 2 * line + bpp]) set.add(d);
     for (let k = 2; k * line <= 32768; k++) set.add(k * line);
   }
