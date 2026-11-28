@@ -5,7 +5,7 @@ import { squeeze } from './squeeze.mjs';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const CFG = { cut: 24, iters: 3 };
+const CFG = {};
 for (const id of readdirSync(I).sort()) {
   const out = squeeze(readFileSync(join(I, id, 'image.png')), CFG);
   mkdirSync(join(O, id), { recursive: true });

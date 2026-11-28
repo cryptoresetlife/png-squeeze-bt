@@ -51,6 +51,16 @@ export class Deflater {
     this.distC = new Float64Array(30);
     this.llF = new Int32Array(288);
     this.dF = new Int32Array(30);
+    this.unseen = 1;
+    this.scout = 1;
+    this.scoutNice = 128;
+    this.nice = 999;
+    this.basins = [[0.5, 8, 6]];
+    this.litAdd = 1;
+    this.lenBase = 7;
+    this.distBase = 5;
+    this.sufC = new Float64Array(32);
+    this.sufD = new Int32Array(32);
   }
 
   findMatches(cut, hcDepth, probes) {
@@ -58,14 +68,15 @@ export class Deflater {
     const n = this.n;
     const head = new Int32Array(65536).fill(-1);
     const son = new Int32Array(131072).fill(-1);
-    const hhead = new Int32Array(65536).fill(-1);
-    const hprev = new Int32Array(hcDepth > 0 ? n : 1);
     const off = new Int32Array(n + 1);
     let cap = Math.max(4096, n * 2);
     let mlen = new Uint16Array(cap);
     let mdist = new Uint16Array(cap);
-    const tl = new Int32Array(1024);
-    const td = new Int32Array(1024);
+    const tl = new Int32Array(4096);
+    const td = new Int32Array(4096);
+    const bestOf = new Int32Array(30);
+    const pe = new Int32Array(probes.length);
+    const pm = new Uint8Array(probes.length);
     const np = probes.length;
     let k = 0;
     let runEnd = 0;
@@ -101,52 +112,31 @@ export class Deflater {
         runEnd = e;
       }
       let m = 0;
-      let full = false;
-      // Fixed distances first: the pixel to the left and the rows above.
-      let best = 2;
+      let fullD = 0;
+      // Fixed distances: the pixels to the left and the rows above, each measured on its own.
+      // pe[p] is how far the bytes are known to equal those d before them; pm[p] whether pe[p] itself differs.
+      const lim = i + maxLen;
       for (let p = 0; p < np; p++) {
         const d = probes[p];
         if (d > i) break;
-        if (raw[i + best - d] !== raw[i + best]) continue;
-        let l = 0;
-        while (l < maxLen && raw[i + l - d] === raw[i + l]) l++;
-        if (l > best) {
-          tl[m] = l;
-          td[m++] = d;
-          best = l;
-          if (l >= maxLen) {
-            full = true;
-            break;
-          }
+        let e = pe[p];
+        if (e <= i) {
+          e = i;
+          pm[p] = 0;
         }
-      }
-      // The nearest short matches by a shallow chain on three bytes.
-      if (hcDepth > 0) {
-        if (!full) {
-          let hb = 2;
-          let cand = hhead[h];
-          let depth = hcDepth;
-          const lo = i - 32768;
-          while (cand >= lo && cand >= 0 && depth-- > 0) {
-            if (raw[cand + hb] === raw[i + hb]) {
-              let l = 0;
-              while (l < maxLen && raw[cand + l] === raw[i + l]) l++;
-              if (l > hb) {
-                tl[m] = l;
-                td[m++] = i - cand;
-                hb = l;
-                if (l >= maxLen) break;
-              }
-            }
-            cand = hprev[cand];
-          }
+        if (pm[p] === 0) {
+          while (e < lim && raw[e - d] === raw[e]) e++;
+          pe[p] = e;
+          if (e < lim) pm[p] = 1;
         }
-        hprev[i] = hhead[h];
-        hhead[h] = i;
+        const l = e >= lim ? maxLen : e - i;
+        if (l < 3) continue;
+        tl[m] = l;
+        td[m++] = d;
+        if (l >= maxLen && fullD === 0) fullD = d;
       }
-      // The binary tree: always updated, its matches the long ones.
-      if (full && head[h] === i - td[m - 1]) {
-        // The tree's root for this hash is the full match the probes found: take its place without a walk.
+      if (fullD !== 0 && head[h] === i - fullD) {
+        // The root of the tree for this hash is a full match the probes found: take its place without a walk.
         const pair = (head[h] & 65535) * 2;
         const cyc = i & 65535;
         son[cyc * 2] = son[pair];
@@ -199,27 +189,31 @@ export class Deflater {
         }
       }
       if (m === 0) continue;
-      // Sort by distance, keep the ones that are longer than every nearer one.
-      for (let a = 1; a < m; a++) {
-        const dd = td[a];
-        const ll = tl[a];
-        let b = a - 1;
-        while (b >= 0 && td[b] > dd) {
-          td[b + 1] = td[b];
-          tl[b + 1] = tl[b];
-          b--;
-        }
-        td[b + 1] = dd;
-        tl[b + 1] = ll;
-      }
-      let last = 2;
+      // Keep, for each distance symbol, the longest match (the nearest on a tie), ordered by length.
+      bestOf.fill(-1);
       for (let a = 0; a < m; a++) {
-        if (tl[a] > last) {
-          last = tl[a];
-          mlen[k] = last;
-          mdist[k++] = td[a];
-        }
+        const d = td[a];
+        const s = d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)];
+        const o = bestOf[s];
+        if (o < 0 || tl[a] > tl[o] || (tl[a] === tl[o] && d < td[o])) bestOf[s] = a;
       }
+      let cnt = 0;
+      for (let s = 0; s < 30; s++) {
+        const a = bestOf[s];
+        if (a < 0) continue;
+        let q = k + cnt;
+        const l = tl[a];
+        const d = td[a];
+        while (q > k && (mlen[q - 1] > l || (mlen[q - 1] === l && mdist[q - 1] > d))) {
+          mlen[q] = mlen[q - 1];
+          mdist[q] = mdist[q - 1];
+          q--;
+        }
+        mlen[q] = l;
+        mdist[q] = d;
+        cnt++;
+      }
+      k += cnt;
     }
     off[n] = k;
     this.off = off;
@@ -227,11 +221,18 @@ export class Deflater {
     this.mdist = mdist;
   }
 
-  /** Default costs before any statistics exist. */
+  /** Costs before any statistics exist: literals by the bytes' own entropy, matches at flat prices. */
   defaultCosts() {
-    this.litC.fill(8.5);
-    for (let l = 3; l <= 258; l++) this.lenC[l] = 7 + LEN_EXTRA[l];
-    for (let s = 0; s < 30; s++) this.distC[s] = 5 + DIST_EBITS[s];
+    const { raw, n, litC } = this;
+    const h = new Int32Array(256);
+    for (let i = 0; i < n; i++) h[raw[i]]++;
+    const t = Math.log2(n || 1);
+    for (let i = 0; i < 256; i++) {
+      const c = (h[i] > 0 ? t - Math.log2(h[i]) : 14) + this.litAdd;
+      litC[i] = c > 14 ? 14 : c;
+    }
+    for (let l = 3; l <= 258; l++) this.lenC[l] = this.lenBase + LEN_EXTRA[l];
+    for (let s = 0; s < 30; s++) this.distC[s] = this.distBase + DIST_EBITS[s];
   }
 
   /** Costs from histograms, as entropy (fractional bits), unseen symbols priced as if seen a fraction of a time. */
@@ -242,12 +243,12 @@ export class Deflater {
     for (let i = 0; i < 30; i++) dt += dF[i];
     const ll2 = Math.log2(lt || 1);
     const d2 = Math.log2(dt || 1);
-    for (let i = 0; i < 256; i++) this.litC[i] = llF[i] > 0 ? ll2 - Math.log2(llF[i]) : ll2 + 1;
+    for (let i = 0; i < 256; i++) this.litC[i] = llF[i] > 0 ? ll2 - Math.log2(llF[i]) : ll2 + this.unseen;
     for (let l = 3; l <= 258; l++) {
       const f = llF[LEN_SYM[l]];
-      this.lenC[l] = (f > 0 ? ll2 - Math.log2(f) : ll2 + 1) + LEN_EXTRA[l];
+      this.lenC[l] = (f > 0 ? ll2 - Math.log2(f) : ll2 + this.unseen) + LEN_EXTRA[l];
     }
-    for (let s = 0; s < 30; s++) this.distC[s] = (dF[s] > 0 ? d2 - Math.log2(dF[s]) : d2 + 1) + DIST_EBITS[s];
+    for (let s = 0; s < 30; s++) this.distC[s] = (dF[s] > 0 ? d2 - Math.log2(dF[s]) : d2 + this.unseen) + DIST_EBITS[s];
   }
 
   /** Costs from actual code lengths. */
@@ -259,7 +260,7 @@ export class Deflater {
 
   /** Shortest path over [bs, be) under the current costs; returns the block {bs, be, n, lv, dv}. */
   parse(bs, be) {
-    const { raw, cost, plen, pdist, off, mlen, mdist, litC, lenC, distC } = this;
+    const { raw, cost, plen, pdist, off, mlen, mdist, litC, lenC, distC, sufC, sufD, nice } = this;
     cost.fill(Infinity, bs + 1, be + 1);
     cost[bs] = 0;
     for (let i = bs; i < be; i++) {
@@ -274,22 +275,58 @@ export class Deflater {
       if (k0 === k1) continue;
       const lim = be - i;
       if (lim >= 259 + 258 && mlen[k1 - 1] === 258 && off[i + 2] > k1 && mlen[off[i + 2] - 1] === 258) {
-        // Inside a long run: only the full-length step.
-        const d = mdist[k1 - 1];
-        nc = c + lenC[258] + distC[d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)]];
+        // Inside a long run: only the full-length step, by its cheapest distance.
+        let bc = Infinity;
+        let bd = 0;
+        for (let k = k1 - 1; k >= k0 && mlen[k] === 258; k--) {
+          const d = mdist[k];
+          const x = distC[d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)]];
+          if (x <= bc) {
+            bc = x;
+            bd = d;
+          }
+        }
+        nc = c + lenC[258] + bc;
         if (nc < cost[i + 258]) {
           cost[i + 258] = nc;
           plen[i + 258] = 258;
-          pdist[i + 258] = d;
+          pdist[i + 258] = bd;
         }
         continue;
       }
+      // For each length the cheapest distance among the matches at least that long.
+      let run = Infinity;
+      let rd = 0;
+      for (let k = k1 - 1; k >= k0; k--) {
+        const d = mdist[k];
+        const x = distC[d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)]];
+        if (x <= run) {
+          run = x;
+          rd = d;
+        }
+        sufC[k - k0] = run;
+        sufD[k - k0] = rd;
+      }
       let l = 3;
+      if (mlen[k1 - 1] >= nice && mlen[k1 - 1] <= lim) {
+        for (let k = k0; k < k1; k++) {
+          const L = mlen[k];
+          if (L < nice) continue;
+          nc = c + sufC[k - k0] + lenC[L];
+          if (nc < cost[i + L]) {
+            cost[i + L] = nc;
+            plen[i + L] = L;
+            pdist[i + L] = sufD[k - k0];
+          }
+        }
+        continue;
+      }
       for (let k = k0; k < k1; k++) {
         let L = mlen[k];
         if (L > lim) L = lim;
-        const d = mdist[k];
-        const base = c + distC[d <= 256 ? DCODE[d - 1] : DCODE[256 + ((d - 1) >> 7)]];
+        if (l > L) continue;
+        const d = sufD[k - k0];
+        const base = c + sufC[k - k0];
         for (; l <= L; l++) {
           nc = base + lenC[l];
           if (nc < cost[i + l]) {
@@ -387,15 +424,28 @@ export class Deflater {
     this.split(blk, bestP, b, cr, out, minSyms);
   }
 
-  /** Re-parse a block `iters` times against its own statistics; returns the smallest seen. */
-  refine(blk, iters) {
-    let best = blk;
-    let bestBits = this.rangeBits(blk, 0, blk.n);
-    let cur = blk;
+  /** Flat-priced matches against literals priced by the entropy of bytes [bs, be). */
+  biasCosts(bs, be, litAdd, lenBase, distBase) {
+    const { raw, litC } = this;
+    const h = new Int32Array(256);
+    for (let i = bs; i < be; i++) h[raw[i]]++;
+    const t = Math.log2(be - bs || 1);
+    for (let i = 0; i < 256; i++) {
+      const c = (h[i] > 0 ? t - Math.log2(h[i]) : 14) + litAdd;
+      litC[i] = c > 14 ? 14 : c;
+    }
+    for (let l = 3; l <= 258; l++) this.lenC[l] = lenBase + LEN_EXTRA[l];
+    for (let s = 0; s < 30; s++) this.distC[s] = distBase + DIST_EBITS[s];
+  }
+
+  /** Iterate a parse of a block against its own statistics, from `cur`; returns the smallest seen. */
+  descend(cur, iters) {
+    let best = cur;
+    let bestBits = this.rangeBits(cur, 0, cur.n);
     for (let it = 0; it < iters; it++) {
       this.hist(cur, 0, cur.n, this.llF, this.dF);
       this.statCosts(this.llF, this.dF);
-      cur = this.parse(blk.bs, blk.be);
+      cur = this.parse(best.bs, best.be);
       const bits = this.rangeBits(cur, 0, cur.n);
       if (bits < bestBits) {
         bestBits = bits;
@@ -406,9 +456,28 @@ export class Deflater {
     return best;
   }
 
+  /**
+   * The best parse of a block: each starting point (the global parse's symbols, and each basin's flat prices) is
+   * taken `scout` quick steps, and the best of them `iters` full ones.
+   */
+  refine(blk, iters) {
+    const full = this.nice;
+    this.nice = this.scoutNice;
+    let best = this.descend(blk, this.scout);
+    for (const [la, lb, db] of this.basins) {
+      this.biasCosts(blk.bs, blk.be, la, lb, db);
+      const r = this.descend(this.parse(blk.bs, blk.be), this.scout);
+      if (r.bits < best.bits) best = r;
+    }
+    this.nice = full;
+    return this.descend(best, iters);
+  }
+
   /** The whole zlib stream. `iters` re-parses a block; `pre` global passes before splitting. */
   compress(iters = 4, pre = 2, minSyms = 64) {
     const n = this.n;
+    const fullNice = this.nice;
+    this.nice = this.scoutNice;
     this.defaultCosts();
     let g = this.parse(0, n);
     for (let p = 1; p < pre; p++) {
@@ -416,8 +485,10 @@ export class Deflater {
       this.statCosts(this.llF, this.dF);
       g = this.parse(0, n);
     }
+    this.nice = fullNice;
     const cuts = [];
-    this.split(g, 0, g.n, this.rangeBits(g, 0, g.n), cuts, minSyms);
+    if (this.force) for (let b = 1; b < this.force; b++) cuts.push(Math.floor((g.n * b) / this.force));
+    else this.split(g, 0, g.n, this.rangeBits(g, 0, g.n), cuts, minSyms);
     // Symbol cuts to byte cuts.
     const bytesAt = [0];
     {

@@ -150,25 +150,36 @@ export function formsOf(rgba, w, h) {
       return { word, r: b[0], g: b[1], b: b[2], a: b[3], count: counts.get(word) };
     });
     const lum = (c) => 299 * c.r + 587 * c.g + 114 * c.b;
-    cols.sort((x, y) => {
-      const tx = x.a === 255 ? 1 : 0;
-      const ty = y.a === 255 ? 1 : 0;
-      if (tx !== ty) return tx - ty;
-      return lum(x) - lum(y) || x.a - y.a || x.word - y.word;
-    });
-    const index = new Map(cols.map((c, i) => [c.word, i]));
-    const plte = new Uint8Array(cols.length * 3);
-    let nt = 0;
-    cols.forEach((c, i) => {
-      plte[i * 3] = c.r;
-      plte[i * 3 + 1] = c.g;
-      plte[i * 3 + 2] = c.b;
-      if (c.a !== 255) nt = i + 1;
-    });
-    const trns = nt ? Uint8Array.from(cols.slice(0, nt), (c) => c.a) : null;
-    const s = new Uint8Array(n);
-    for (let i = 0; i < n; i++) s[i] = index.get(u32[i]);
-    forms.push({ ct: 3, bpp: 1, s, plte, trns, extra: 12 + plte.length + (trns ? 12 + trns.length : 0) });
+    // The colour most rows start with: as entry 0 it runs on from each row's filter byte 0.
+    const edge = new Map();
+    for (let y = 0; y < h; y++) {
+      edge.set(u32[y * w], (edge.get(u32[y * w]) ?? 0) + 1);
+      edge.set(u32[y * w + w - 1], (edge.get(u32[y * w + w - 1]) ?? 0) + 1);
+    }
+    const byCount = (x, y) => y.count - x.count || x.word - y.word;
+    const lead = [...cols].sort((x, y) => (edge.get(y.word) ?? 0) - (edge.get(x.word) ?? 0) || byCount(x, y))[0];
+    const transparentFirst = (x, y) => (x.a === 255 ? 1 : 0) - (y.a === 255 ? 1 : 0);
+    const orders = [
+      // Entry 0 the leading colour, then the transparent ones, then by count.
+      [lead, ...cols.filter((c) => c !== lead).sort((x, y) => transparentFirst(x, y) || byCount(x, y))],
+      // By luminance: neighbours in tone are neighbours in index, which the filters like.
+      [...cols].sort((x, y) => transparentFirst(x, y) || lum(x) - lum(y) || x.a - y.a || x.word - y.word),
+    ];
+    for (const order of orders) {
+      const index = new Map(order.map((c, i) => [c.word, i]));
+      const plte = new Uint8Array(order.length * 3);
+      let nt = 0;
+      order.forEach((c, i) => {
+        plte[i * 3] = c.r;
+        plte[i * 3 + 1] = c.g;
+        plte[i * 3 + 2] = c.b;
+        if (c.a !== 255) nt = i + 1;
+      });
+      const trns = nt ? Uint8Array.from(order.slice(0, nt), (c) => c.a) : null;
+      const s = new Uint8Array(n);
+      for (let i = 0; i < n; i++) s[i] = index.get(u32[i]);
+      forms.push({ ct: 3, bpp: 1, s, plte, trns, extra: 12 + plte.length + (trns ? 12 + trns.length : 0) });
+    }
     if (!grey) return forms;
   }
   const ct = grey ? (opaque ? 0 : 4) : opaque ? 2 : 6;
@@ -292,41 +303,50 @@ function refineBands(F, rows, stride, h, band, tail) {
   }
 }
 
-export function bestRows(form, w, h, bands) {
+/** The cheapest whole-image filter plan of a form by zlib: each fixed filter and the minimum-sum heuristic. */
+export function screenForm(form, w, h) {
   const stride = w * form.bpp;
   const F = allFilters(form.s, w, h, form.bpp);
   let best = null;
   const consider = (rows) => {
-    const raw = assemble(F, rows, stride, 0, h);
-    const size = zsize(raw);
-    if (best === null || size < best.size) best = { rows: rows.slice(), raw, size };
+    const size = zsize(assemble(F, rows, stride, 0, h));
+    if (best === null || size < best.size) best = { rows, size };
   };
   for (let t = 0; t < 5; t++) consider(new Uint8Array(h).fill(t));
   consider(minsumRows(F, stride, h));
-  const rows = best.rows.slice();
-  for (const [band, tail] of bands) {
-    refineBands(F, rows, stride, h, band, tail);
-    consider(rows);
-  }
-  return best;
+  return { form, F, stride, rows: best.rows, size: best.size, total: best.size + form.extra };
 }
 
 // ---------------------------------------------------------------- main
 
 export function squeeze(buf, cfg = {}) {
   const { w, h, rgba } = readPng(buf);
-  let best = null;
-  for (const form of formsOf(rgba, w, h)) {
-    const r = bestRows(form, w, h, cfg.bands ?? [[16, 4], [2, 2]]);
-    const total = r.size + form.extra;
-    if (best === null || total < best.total) best = { form, raw: r.raw, total };
+  let pick = null;
+  const forms = formsOf(rgba, w, h);
+  for (let fi = 0; fi < forms.length; fi++) {
+    if (cfg.form !== undefined && cfg.form !== fi && cfg.form < forms.length) continue;
+    const r = screenForm(forms[fi], w, h);
+    if (cfg.log) cfg.log('form ' + fi + ' ct ' + forms[fi].ct + ' zlib ' + r.total + ' rows ' + r.rows[0] + '..' + r.rows[h - 1]);
+    if (pick === null || r.total < pick.total) pick = r;
   }
-  const line = best.raw.length / h;
-  const bpp = best.form.bpp;
+  const { form, F, stride } = pick;
+  let rows = pick.rows.slice();
+  let size = pick.size;
+  for (const [band, tail] of cfg.bands ?? [[64, 8], [16, 4], [4, 2]]) {
+    const trial = rows.slice();
+    refineBands(F, trial, stride, h, band, tail);
+    const z = zsize(assemble(F, trial, stride, 0, h));
+    if (z < size) {
+      size = z;
+      rows = trial;
+    }
+  }
+  const raw = assemble(F, rows, stride, 0, h);
+  const line = stride + 1;
+  const bpp = form.bpp;
   const set = new Set([1, bpp, 2 * bpp, 3 * bpp, 4 * bpp]);
   for (let k = 1; k * line <= 32768; k++) for (const d of [k * line - bpp, k * line, k * line + bpp]) set.add(d);
   const probes = [...set].sort((a, b) => a - b);
-  const idat = zopf(best.raw, { probes, hc: 0, cut: cfg.cut ?? 24, iters: cfg.iters ?? 3, pre: cfg.pre ?? 2 });
-  return writePng(w, h, best.form.ct, best.form.plte, best.form.trns, idat);
+  const idat = zopf(raw, { probes, hc: 0, cut: cfg.cut ?? 64, iters: cfg.iters ?? 3, pre: cfg.pre ?? 2 });
+  return writePng(w, h, form.ct, form.plte, form.trns, idat);
 }
-
