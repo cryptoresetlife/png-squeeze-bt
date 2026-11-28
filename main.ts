@@ -7,7 +7,7 @@ import { plain, prepare, squeezePrepared } from './squeeze.mjs';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 /** The whole run's work, in estimated milliseconds on the reference machine. */
-const BUDGET = 9500;
+const BUDGET = 8800;
 
 const ids = readdirSync(I).sort();
 // Whatever goes wrong with one image must not cost the others their answers: a failed step falls back to a

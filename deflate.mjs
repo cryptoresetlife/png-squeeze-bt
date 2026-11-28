@@ -352,7 +352,7 @@ export class Deflater {
     }
     off[n] = k;
     // Work done, in counted steps: what the budget is kept by.
-    this.work += n + slow * (8 + np) + steps * 4;
+    this.work += n + slow * (10 + np * 0.5) + steps * 4;
     this.off = off;
     this.mlen = mlen;
     this.mdist = mdist;

@@ -498,7 +498,7 @@ export function squeezePrepared(prep, cfg = {}) {
   const { w, h, forms } = prep;
   const share = cfg.share ?? Infinity;
   // A noisy image's counted deflate work runs slower than a clean one's.
-  const unit = MS.unit * (prep.noise > 0.16 ? 1.8 : prep.noise > 0.1 ? 1.5 : 1);
+  const unit = MS.unit * (prep.noise > 0.16 ? 1.45 : prep.noise > 0.1 ? 1.3 : 1);
   // How far the essential steps may overdraw the share.
   const soft = cfg.soft ?? 1.3;
   const z0 = zms();
