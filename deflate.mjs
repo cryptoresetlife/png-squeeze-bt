@@ -736,6 +736,9 @@ export class Deflater {
       } else {
         w.put(2, 2);
         if (!this.tune) lengthsOf(this.llF, this.dF, ll, d);
+        // A fixed block before this one left lengths for symbols 286 and 287: a dynamic block has none.
+        ll[286] = 0;
+        ll[287] = 0;
         headerBits(ll, d, w);
       }
       const lc = canonical(ll, 288);

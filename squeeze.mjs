@@ -484,7 +484,8 @@ export function squeezePrepared(prep, cfg = {}) {
   }
   const bpp = form.bpp;
   const set = new Set([1, bpp, 2 * bpp, 3 * bpp, 4 * bpp]);
-  for (let k = 1; k * line <= 32768; k++) for (const d of [k * line - bpp, k * line, k * line + bpp]) set.add(d);
+  // The rows above: the nearest two with their neighbours a pixel either side, the farther ones straight up.
+  for (let k = 1; k * line <= 32768; k++) for (const d of k <= 2 ? [k * line - bpp, k * line, k * line + bpp] : [k * line]) set.add(d);
   const probes = [...set].sort((x, y) => x - y);
   const raw = assemble(F, rows, stride, 0, h);
   const cut = cfg.cut ?? (share - used() > 1.3 * floor ? 64 : 16);
@@ -499,7 +500,16 @@ export function squeezePrepared(prep, cfg = {}) {
     d.resplit = tier === 4 ? 2 : tier === 3 ? 1 : 0;
     return tier >= 1 ? 1 : 0;
   };
-  const idat = d.compress(1, 1, 64);
+  let idat = d.compress(1, 1, 64);
+  // Never trust a stream unread: if it does not inflate to the very bytes, zlib's own takes its place.
+  let sound = false;
+  try {
+    const back = inflateSync(idat);
+    sound = back.length === raw.length && Buffer.compare(back, raw) === 0;
+  } catch {
+    sound = false;
+  }
+  if (!sound) idat = deflateSync(raw, { level: 9, memLevel: 9 });
   const total = used() + d.work * MS.unit;
   if (cfg.log) cfg.log('share ' + share.toFixed(0) + ' used ' + total.toFixed(0) + ' bands ' + levels + ' cut ' + cut + ' tier ' + tier);
   return { png: writePng(w, h, form.ct, form.plte, form.trns, idat), used: total };

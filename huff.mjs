@@ -127,12 +127,17 @@ export function buildLengths(freq, n, limit, lens) {
       }
     }
   }
-  // Spend what is left on the most frequent symbols.
-  for (let i = m - 1; i >= 0 && kraft < full; i--) {
-    const s = srt[i];
-    while (lens[s] > 1 && kraft + 2 ** (limit - lens[s]) <= full) {
-      kraft += 2 ** (limit - lens[s]);
-      lens[s]--;
+  // Spend exactly what is left, so the code is complete: the deepest codes first (their steps are the smallest),
+  // the most frequent of a depth first. What is left is always a multiple of the step at the depth in turn.
+  let short = full - kraft;
+  for (let l = limit; l >= 2 && short > 0; l--) {
+    const step = 2 ** (limit - l);
+    for (let i = m - 1; i >= 0 && short >= step; i--) {
+      const s = srt[i];
+      if (lens[s] === l) {
+        lens[s] = l - 1;
+        short -= step;
+      }
     }
   }
 }
