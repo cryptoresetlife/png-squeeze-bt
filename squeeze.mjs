@@ -629,3 +629,12 @@ export function squeezePrepared(prep, cfg = {}) {
 export function squeeze(buf, cfg = {}) {
   return squeezePrepared(prepare(buf), cfg).png;
 }
+
+/** The image again as an RGBA PNG by zlib alone, every row unfiltered: the answer of last resort. */
+export function plain(buf) {
+  const { w, h, rgba } = readPng(buf);
+  const stride = w * 4;
+  const raw = new Uint8Array(h * (stride + 1));
+  for (let y = 0; y < h; y++) raw.set(rgba.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+  return writePng(w, h, 6, null, null, deflateSync(raw, { level: 9, memLevel: 9 }));
+}

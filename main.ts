@@ -2,7 +2,7 @@
 // One work budget is spread over the set: each image's share follows its size, and what an image leaves is passed on.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { prepare, squeezePrepared } from './squeeze.mjs';
+import { plain, prepare, squeezePrepared } from './squeeze.mjs';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -10,7 +10,16 @@ const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const BUDGET = 10000;
 
 const ids = readdirSync(I).sort();
-const preps = ids.map((id) => prepare(readFileSync(join(I, id, 'image.png'))));
+// Whatever goes wrong with one image must not cost the others their answers: a failed step falls back to a
+// plainer one, down to the input file itself (a valid answer, if a large one).
+const files = ids.map((id) => readFileSync(join(I, id, 'image.png')));
+const preps = files.map((buf) => {
+  try {
+    return prepare(buf);
+  } catch {
+    return { weight: 0, failed: true };
+  }
+});
 let left = BUDGET;
 // A flat image's fixed claim on the budget (estimated milliseconds); the rest is shared by weight.
 const FLAT = 880;
@@ -28,9 +37,21 @@ const spend = (p, used) => {
   if (weight(p) === 0) flats--;
 };
 for (let k = 0; k < ids.length; k++) {
-  const { png, used } = squeezePrepared(preps[k], { share: shareOf(preps[k]) });
+  let png = null;
+  let used = 300;
+  try {
+    if (preps[k].failed) throw new Error('unprepared');
+    ({ png, used } = squeezePrepared(preps[k], { share: shareOf(preps[k]) }));
+  } catch {
+    try {
+      png = plain(files[k]);
+    } catch {
+      png = files[k];
+    }
+  }
   spend(preps[k], used);
   preps[k] = null;
+  files[k] = null;
   mkdirSync(join(O, ids[k]), { recursive: true });
   writeFileSync(join(O, ids[k], 'image.png'), png);
 }
