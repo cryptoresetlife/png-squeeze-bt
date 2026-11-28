@@ -134,6 +134,7 @@ export class Deflater {
     this.llF = new Int32Array(288);
     this.dF = new Int32Array(30);
     this.unseen = 1;
+    this.polishSweeps = 0;
     this.prune = true;
     this.tune = true;
     this.resplit = 0;
@@ -604,16 +605,15 @@ export class Deflater {
     return blockBits(llF, dF);
   }
 
-  /** Split points (chunk indices) by recursive bisection on block bits, each side at least `min` chunks. */
-  split(a, b, whole, out, min) {
-    if (b - a < 2 * min) return;
-    // Sample-and-narrow search for the cheapest split.
+  /** The cheapest place to cut chunks [a, b) in two, each side at least `min`: {p, cost, l, r}, p -1 if none. */
+  bestCut(a, b, min) {
     let lo = a + min;
     let hi = b - min;
     let bestP = -1;
     let bestC = Infinity;
     let cl = 0;
     let cr = 0;
+    // Sample and narrow.
     for (;;) {
       const span = hi - lo;
       if (span < 0) break;
@@ -644,10 +644,44 @@ export class Deflater {
       lo = Math.max(a + min, roundP - step);
       hi = Math.min(b - min, roundP + step);
     }
-    if (bestP < 0 || bestC >= whole) return;
-    this.split(a, bestP, cl, out, min);
-    out.push(bestP);
-    this.split(bestP, b, cr, out, min);
+    return { p: bestP, cost: bestC, l: cl, r: cr };
+  }
+
+  /** Split points (chunk indices) by recursive bisection on block bits, each side at least `min` chunks. */
+  split(a, b, whole, out, min) {
+    if (b - a < 2 * min) return;
+    const c = this.bestCut(a, b, min);
+    if (c.p < 0 || c.cost >= whole) return;
+    this.split(a, c.p, c.l, out, min);
+    out.push(c.p);
+    this.split(c.p, b, c.r, out, min);
+  }
+
+  /**
+   * Bisection never looks back at a cut once made: here each cut in turn is dropped if its two blocks are
+   * cheaper as one, or moved to the best place between its neighbours. A few sweeps, in place.
+   */
+  polish(cuts, min, sweeps) {
+    for (let sweep = 0; sweep < sweeps; sweep++) {
+      let changed = false;
+      for (let i = 0; i < cuts.length; i++) {
+        const a = i === 0 ? 0 : cuts[i - 1];
+        const b = i + 1 < cuts.length ? cuts[i + 1] : this.chunks;
+        const now = this.chunkBits(a, cuts[i]) + this.chunkBits(cuts[i], b);
+        if (this.chunkBits(a, b) <= now) {
+          cuts.splice(i, 1);
+          i--;
+          changed = true;
+          continue;
+        }
+        const c = this.bestCut(a, b, min);
+        if (c.p >= 0 && c.cost < now && c.p !== cuts[i]) {
+          cuts[i] = c.p;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
   }
 
   /** Flat-priced matches against literals priced by the entropy of bytes [bs, be). */
@@ -749,7 +783,9 @@ export class Deflater {
       const gsz = Math.max(8, Math.ceil(g.n / 8192));
       this.prefix(g, gsz);
       const cc = [];
-      this.split(0, this.chunks, this.chunkBits(0, this.chunks), cc, Math.max(1, Math.ceil(minSyms / gsz)));
+      const least = Math.max(1, Math.ceil(minSyms / gsz));
+      this.split(0, this.chunks, this.chunkBits(0, this.chunks), cc, least);
+      if (this.polishSweeps > 0) this.polish(cc, least, this.polishSweeps);
       for (const c of cc) cuts.push(c * gsz);
       this.pre = null;
     }
