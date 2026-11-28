@@ -480,8 +480,25 @@ export function prepare(buf, cfg = {}) {
   const f = forms[forms.length - 1];
   const stride = w * f.bpp;
   const probe = new Uint8Array(Math.floor(h / 8) * stride);
-  const F4 = allFilters(f.s, w, h, f.bpp)[4];
-  for (let k = 0; k < Math.floor(h / 8); k++) probe.set(F4.subarray(k * 8 * stride, (k * 8 + 1) * stride), k * stride);
+  {
+    const sm = f.s;
+    const bpp = f.bpp;
+    for (let k = 0; k < Math.floor(h / 8); k++) {
+      const y = k * 8;
+      const o = y * stride;
+      const q = k * stride;
+      for (let i = 0; i < stride; i++) {
+        const a = i >= bpp ? sm[o + i - bpp] : 0;
+        const b = y > 0 ? sm[o + i - stride] : 0;
+        const c = y > 0 && i >= bpp ? sm[o + i - stride - bpp] : 0;
+        const p = a + b - c;
+        const pa = p > a ? p - a : a - p;
+        const pb = p > b ? p - b : b - p;
+        const pc = p > c ? p - c : c - p;
+        probe[q + i] = sm[o + i] - (pa <= pb && pa <= pc ? a : pb <= pc ? b : c);
+      }
+    }
+  }
   const noise = deflateSync(probe, { level: 1 }).length / probe.length;
   // A flat image (one palette form) is cheap and gains the most from full effort: it has a fixed claim on the
   // budget. The others weigh in by a fixed part and their raw bytes, a noisy one's counted heavier.
