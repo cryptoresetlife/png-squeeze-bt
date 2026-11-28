@@ -268,13 +268,17 @@ function minsumRows(F, stride, h) {
 
 // The zlib level every plan is weighed at: 6, or 1 for an image so noisy that zlib's match search buys nothing.
 let ZL = 6;
+/** Estimated milliseconds on the reference machine per counted unit of work: the budget's currency. */
+const MS = { call: 0.0466, inMB: 1.67, outKB: 0.083, outKBnoisy: 0.13, unit: 1.6e-6, fixed: 40, perByte: 2.5e-5 };
+
 /** What zlib has been asked to do so far: calls, bytes in, bytes out. The work budget is kept by these counts. */
-export const zwork = { calls: 0, in: 0, out: 0 };
+export const zwork = { calls: 0, in: 0, out: 0, ms: 0 };
 const zsize = (raw) => {
   const size = deflateSync(raw, { level: ZL, memLevel: 9 }).length;
   zwork.calls++;
   zwork.in += raw.length;
   zwork.out += size;
+  zwork.ms += MS.call + (raw.length / 1e6) * MS.inMB + (size / 1e3) * (ZL === 6 ? MS.outKB : MS.outKBnoisy);
   return size;
 };
 
@@ -306,6 +310,7 @@ export function refineBands(F, rows, stride, h, band, tail, filters = [0, 1, 2, 
       zwork.calls++;
       zwork.in += raw.length;
       zwork.out += size;
+      zwork.ms += MS.call + (raw.length / 1e6) * MS.inMB + (size / 1e3) * (ZL === 6 ? MS.outKB : MS.outKBnoisy);
       if (size < best) {
         best = size;
         bestT = t;
@@ -370,14 +375,25 @@ export function viterbiRows(F, stride, h, keep, level, fan = 5) {
 }
 
 /** The cheapest whole-image filter plan of a form by zlib: each fixed filter and the minimum-sum heuristic. */
-export function screenForm(form, w, h) {
+export function screenForm(form, w, h, quick = false) {
   const stride = w * form.bpp;
   const F = allFilters(form.s, w, h, form.bpp);
   const all = [];
   const consider = (rows, fixed) => {
     all.push({ rows, size: zsize(assemble(F, rows, stride, 0, h)), fixed });
   };
-  for (let t = 0; t < 5; t++) consider(new Uint8Array(h).fill(t), t);
+  // A noisy image is slow to weigh whole: its fixed filters are ranked on every eighth row first, and only the
+  // best two go on to the whole-image weighing.
+  let fixed = [0, 1, 2, 3, 4];
+  if (quick) {
+    const probe = new Uint8Array(Math.floor(h / 8) * stride);
+    const sizes = fixed.map((t) => {
+      for (let k = 0; k < Math.floor(h / 8); k++) probe.set(F[t].subarray(k * 8 * stride, (k * 8 + 1) * stride), k * stride);
+      return deflateSync(probe, { level: 1 }).length;
+    });
+    fixed = fixed.sort((x, y) => sizes[x] - sizes[y] || x - y).slice(0, 2).sort((x, y) => x - y);
+  }
+  for (const t of fixed) consider(new Uint8Array(h).fill(t), t);
   consider(minsumRows(F, stride, h), undefined);
   all.sort((x, y) => x.size - y.size);
   const best = all[0];
@@ -450,9 +466,7 @@ function entropyRefine(F, stride, h, rows, rounds) {
   }
 }
 
-/** Estimated milliseconds on the reference machine per counted unit of work: the budget's currency. */
-const MS = { call: 0.0466, inMB: 1.67, outKB: 0.083, unit: 1.6e-6, fixed: 40, perByte: 2.5e-5 };
-const zms = () => zwork.calls * MS.call + (zwork.in / 1e6) * MS.inMB + (zwork.out / 1e3) * MS.outKB;
+const zms = () => zwork.ms;
 
 /** A screenshot's pixels and the forms it can be written in: {w, h, forms, n} with n its raw data's bytes. */
 export function prepare(buf, cfg = {}) {
@@ -483,6 +497,8 @@ export function prepare(buf, cfg = {}) {
 export function squeezePrepared(prep, cfg = {}) {
   const { w, h, forms } = prep;
   const share = cfg.share ?? Infinity;
+  // A noisy image's counted deflate work runs slower than a clean one's.
+  const unit = MS.unit * (prep.noise > 0.1 ? 1.15 : 1);
   // How far the essential steps may overdraw the share.
   const soft = cfg.soft ?? 1.3;
   const z0 = zms();
@@ -496,7 +512,7 @@ export function squeezePrepared(prep, cfg = {}) {
       break;
     }
     if (cfg.form !== undefined && cfg.form !== fi && cfg.form < forms.length) continue;
-    const r = screenForm(forms[fi], w, h);
+    const r = screenForm(forms[fi], w, h, cfg.quick ?? prep.noise > 0.1);
     if (cfg.log) cfg.log('form ' + fi + ' ct ' + forms[fi].ct + ' zlib ' + r.total + ' rows ' + r.rows[0] + '..' + r.rows[h - 1]);
     if (pick === null || r.total < pick.total) pick = r;
   }
@@ -574,7 +590,8 @@ export function squeezePrepared(prep, cfg = {}) {
   // The five filterings are done with: let them go before the deflate takes its own memory.
   F = null;
   pick = null;
-  const cut = cfg.cut ?? (share - used() > 0.6 * floor ? 64 : 24);
+  // A very noisy image has few matches to find: a shallow tree search there.
+  const cut = cfg.cut ?? (prep.noise > (cfg.shallowAt ?? 9) ? 16 : share - used() > 0.6 * floor ? 64 : 24);
   // Under a full-length copy of the rows above, the tree is left alone for images of whole-pixel bytes (it keeps
   // older sources within reach); for one-byte pixels every position is kept.
   const d = new Deflater(raw, cut, 0, probes, 1, bpp >= 3);
@@ -585,11 +602,11 @@ export function squeezePrepared(prep, cfg = {}) {
     // How many more passes over the data the share still pays for, and what they are best spent on: a step
     // against the block's own statistics first; for a grainy image the second starting point next; then
     // re-splitting rounds; for a clean image the second starting point last.
-    passMs = passWork * MS.unit;
-    mfMs = (d.work - passWork) * MS.unit;
-    const passes = (share - used() - d.work * MS.unit) / passMs;
+    passMs = passWork * unit;
+    mfMs = (d.work - passWork) * unit;
+    const passes = (share - used() - d.work * unit) / passMs;
     // The first rungs of the ladder may overdraw the share too.
-    const lenient = (share * soft - used() - d.work * MS.unit) / passMs;
+    const lenient = (share * soft - used() - d.work * unit) / passMs;
     const grainy = prep.noise > (cfg.grain ?? 0.04);
     // The ladder, cheapest first: re-splitting rounds (each a pass against the blocks' own statistics); for a
     // grainy image the second starting point as soon as one round is paid; at the top, a scouting step and a
@@ -621,7 +638,7 @@ export function squeezePrepared(prep, cfg = {}) {
     sound = false;
   }
   if (!sound) idat = deflateSync(raw, { level: 9, memLevel: 9 });
-  const total = used() + d.work * MS.unit;
+  const total = used() + d.work * unit;
   if (cfg.log) cfg.log('share ' + share.toFixed(0) + ' used ' + total.toFixed(0) + ' bands ' + levels + ' zplan ' + size + ' cut ' + cut + ' tier ' + tier + ' mf ' + mfMs.toFixed(0) + ' pass ' + passMs.toFixed(0) + ' nMB ' + (n / 1e6).toFixed(2));
   return { png: writePng(w, h, form.ct, form.plte, form.trns, idat), used: total };
 }

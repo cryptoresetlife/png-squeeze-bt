@@ -533,6 +533,7 @@ export class Deflater {
     this.work += (be - bs) * 3 + (off[be] - off[bs]) * 2 + relax;
     let cnt = 0;
     for (let i = be; i > bs; i -= plen[i]) cnt++;
+    this.work += cnt * 3;
     const lv = new Uint16Array(cnt);
     const dv = new Uint16Array(cnt);
     let j = cnt;
@@ -553,6 +554,7 @@ export class Deflater {
 
   /** Histograms of symbols [a, b) of a block into llF/dF (with the end-of-block). */
   hist(blk, a, b, llF, dF) {
+    this.work += (b - a) * 3;
     llF.fill(0);
     dF.fill(0);
     const { lv, dv } = blk;
@@ -574,6 +576,7 @@ export class Deflater {
 
   /** Cumulative histograms of a parse at every `g` symbols, so any chunk range is priced without a recount. */
   prefix(blk, g) {
+    this.work += blk.n * 4;
     const chunks = Math.ceil(blk.n / g);
     const pre = new Int32Array((chunks + 1) * 316);
     const { lv, dv } = blk;
@@ -839,6 +842,7 @@ export class Deflater {
         ll[287] = 0;
         headerBits(ll, d, w);
       }
+      this.work += blk.n * 10;
       const lc = canonical(ll, 288);
       const dc = canonical(d, 30);
       const { lv, dv } = blk;
