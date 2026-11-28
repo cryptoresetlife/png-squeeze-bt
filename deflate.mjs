@@ -15,9 +15,9 @@ function lengthsOf(llF, dF, ll, d) {
 }
 
 /** Bits of a dynamic block with these histograms (llF counts its end-of-block). */
-export function blockBits(llF, dF) {
+export function blockBits(llF, dF, quick = false) {
   lengthsOf(llF, dF, llLens, dLens);
-  let bits = 3 + headerBits(llLens, dLens);
+  let bits = 3 + headerBits(llLens, dLens, null, quick);
   for (let i = 0; i < 286; i++) bits += llF[i] * llLens[i];
   for (let s = 0; s < 29; s++) bits += llF[257 + s] * LEN_EBITS[s];
   for (let s = 0; s < 30; s++) bits += dF[s] * (dLens[s] + DIST_EBITS[s]);
@@ -134,6 +134,7 @@ export class Deflater {
     this.llF = new Int32Array(288);
     this.dF = new Int32Array(30);
     this.unseen = 1;
+    this.quickSplit = true;
     this.polishSweeps = 0;
     this.prune = true;
     this.tune = true;
@@ -605,7 +606,7 @@ export class Deflater {
     for (let i = 0; i < 286; i++) llF[i] = pre[y + i] - pre[x + i];
     for (let i = 0; i < 30; i++) dF[i] = pre[y + 286 + i] - pre[x + 286 + i];
     llF[256] = 1;
-    return blockBits(llF, dF);
+    return blockBits(llF, dF, this.quickSplit);
   }
 
   /** The cheapest place to cut chunks [a, b) in two, each side at least `min`: {p, cost, l, r}, p -1 if none. */

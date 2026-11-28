@@ -190,7 +190,7 @@ function rle(n, use16, use17, use18) {
 }
 
 /** Bits of the dynamic header for these code lengths; with `w`, writes it (after BFINAL and BTYPE). */
-export function headerBits(ll, d, w = null) {
+export function headerBits(ll, d, w = null, quick = false) {
   let hlit = 286;
   while (hlit > 257 && ll[hlit - 1] === 0) hlit--;
   let hdist = 30;
@@ -200,7 +200,8 @@ export function headerBits(ll, d, w = null) {
   for (let i = 0; i < hdist; i++) seq[hlit + i] = d[i];
   let best = Infinity;
   let bestMode = 0;
-  for (let mode = 0; mode < 8; mode++) {
+  // A quick answer weighs only the form with every repeat code allowed: an estimate, a little high at times.
+  for (let mode = quick ? 7 : 0; mode < 8; mode++) {
     const k = rle(n, (mode & 1) !== 0, (mode & 2) !== 0, (mode & 4) !== 0);
     clFreq.fill(0);
     for (let i = 0; i < k; i++) clFreq[rleSym[i]]++;
