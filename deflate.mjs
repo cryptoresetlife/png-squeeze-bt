@@ -68,6 +68,7 @@ export class Deflater {
     const td = new Int32Array(1024);
     const np = probes.length;
     let k = 0;
+    let runEnd = 0;
     for (let i = 0; i < n; i++) {
       off[i] = k;
       if (k + 600 > cap) {
@@ -82,6 +83,23 @@ export class Deflater {
       const maxLen = n - i < 258 ? n - i : 258;
       if (maxLen < 3) continue;
       const h = (Math.imul((raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2], 0x9e3779b1) >>> 16) & 0xffff;
+      if (i < runEnd - 258 && head[h] === i - 1) {
+        // Deep inside a run of one byte: the full match at distance 1 is the only one worth keeping.
+        mlen[k] = 258;
+        mdist[k++] = 1;
+        const pair = ((i - 1) & 65535) * 2;
+        const cyc = i & 65535;
+        son[cyc * 2] = son[pair];
+        son[cyc * 2 + 1] = son[pair + 1];
+        head[h] = i;
+        continue;
+      }
+      if (i >= runEnd && raw[i + 1] === raw[i] && raw[i + 2] === raw[i]) {
+        const v = raw[i];
+        let e = i + 3;
+        while (e < n && raw[e] === v) e++;
+        runEnd = e;
+      }
       let m = 0;
       let full = false;
       // Fixed distances first: the pixel to the left and the rows above.
