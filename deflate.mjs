@@ -166,8 +166,13 @@ export class Deflater {
     const np = probes.length;
     const skipFull = this.skipFull;
     const skipLen = this.skipLen;
+    const skipMaxD = Deflater.skipMaxD ?? 99999;
     const align = 1;
     const hashLen = this.align;
+    // Stretches [start, end) of positions deep inside one-byte runs, each with the lone match (258, 1).
+    let deep = new Int32Array(1024);
+    let nd = 0;
+    let deepEnd = -1;
     let k = 0;
     let slow = 0;
     let steps = 0;
@@ -199,6 +204,17 @@ export class Deflater {
         mlen[k] = 258;
         msym[k] = 0;
         mdist[k++] = 1;
+        if (i !== deepEnd) {
+          if (nd + 2 > deep.length) {
+            const g = new Int32Array(deep.length * 2);
+            g.set(deep);
+            deep = g;
+          }
+          deep[nd++] = i;
+          deep[nd++] = i;
+        }
+        deepEnd = i + 1;
+        deep[nd - 1] = deepEnd;
         const pair = ((i - align) & 65535) * 2;
         const cyc = i & 65535;
         son[cyc * 2] = son[pair];
@@ -248,7 +264,7 @@ export class Deflater {
         son[cyc * 2] = son[pair];
         son[cyc * 2 + 1] = son[pair + 1];
         head[h] = i;
-      } else if ((fullD !== 0 || longD !== 0) && skipFull) {
+      } else if (((fullD !== 0 && fullD <= skipMaxD) || longD !== 0) && skipFull) {
         // A full-length copy of the rows above: the tree learns nothing it needs from this position.
       } else {
         let cur = head[h];
@@ -340,6 +356,7 @@ export class Deflater {
     this.mlen = mlen;
     this.mdist = mdist;
     this.msym = msym;
+    this.deep = deep.subarray(0, nd);
   }
 
   /** Costs before any statistics exist: literals by the bytes' own entropy, matches at flat prices. */
@@ -385,7 +402,44 @@ export class Deflater {
     cost.fill(Infinity, bs + 1, be + 1);
     cost[bs] = 0;
     let relax = 0;
+    const deep = this.deep;
+    const m258 = lenC[258] + distC[0];
+    // The next deep stretch at or after the block's start, by bisection.
+    let di = 0;
+    {
+      let lo = 0;
+      let hi = deep.length >> 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (deep[mid * 2 + 1] <= bs) lo = mid + 1;
+        else hi = mid;
+      }
+      di = lo * 2;
+    }
+    let tightAt = di < deep.length ? (deep[di] > bs ? deep[di] : bs) + 258 : -1;
     for (let i = bs; i < be; i++) {
+      if (i === tightAt) {
+        // Past the first 258 positions of a deep stretch the run's own full-length steps reach everything.
+        let hi = deep[di + 1];
+        if (hi > be - 258) hi = be - 258;
+        if (hi > i) {
+          for (let j = i; j < hi; j++) {
+            cost[j + 258] = cost[j] + m258;
+            plen[j + 258] = 258;
+            pdist[j + 258] = 1;
+          }
+          relax += hi - i;
+          i = hi - 1;
+          di += 2;
+          tightAt = di < deep.length ? deep[di] + 258 : -1;
+          continue;
+        }
+      }
+      if (di < deep.length && i >= deep[di + 1]) {
+        di += 2;
+        tightAt = di < deep.length ? deep[di] + 258 : -1;
+        if (tightAt !== -1 && tightAt <= i) tightAt = -1;
+      }
       const c = cost[i];
       let nc = c + litC[raw[i]];
       if (nc < cost[i + 1]) {

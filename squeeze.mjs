@@ -387,20 +387,66 @@ export function screenForm(form, w, h) {
 // ---------------------------------------------------------------- main
 
 /**
- * Marks for Up the rows that repeat the row above in at least `share` of their samples and are not one value
- * throughout: under Up such a row is (nearly) all zeros, cheaper than a copy from a line's distance.
+ * Marks for Up the rows that repeat the row above exactly and change value along the row at least `turns` times:
+ * under Up such a row is all zeros, cheaper than copying it from a line's distance or spelling its runs again.
  */
-function upRows(sm, stride, h, rows, share) {
-  const allow = Math.floor(stride * (1 - share));
+function upRows(sm, stride, bpp, h, rows, turns) {
   for (let y = 1; y < h; y++) {
     const o = y * stride;
-    let differ = 0;
-    let one = true;
-    for (let i = 0; i < stride && differ <= allow; i++) {
-      if (sm[o + i] !== sm[o + i - stride]) differ++;
-      if (sm[o + i] !== sm[o]) one = false;
+    let same = true;
+    for (let i = 0; i < stride; i++) {
+      if (sm[o + i] !== sm[o + i - stride]) {
+        same = false;
+        break;
+      }
     }
-    if (differ <= allow && !one) rows[y] = 2;
+    if (!same) continue;
+    let changes = 0;
+    for (let i = bpp; i < stride && changes < turns; i++) if (sm[o + i] !== sm[o + i - bpp]) changes++;
+    if (changes >= turns) rows[y] = 2;
+  }
+}
+
+/**
+ * Among the rows a plan already filters, each takes the filter (Sub, Up, Average or Paeth) whose bytes are
+ * cheapest under the histogram of all the filtered rows: where literals dominate, that is what the block's code
+ * will charge. A few rounds, in place.
+ */
+function entropyRefine(F, stride, h, rows, rounds) {
+  const hist = new Float64Array(256);
+  const cost = new Float64Array(256);
+  for (let round = 0; round < rounds; round++) {
+    hist.fill(0);
+    let total = 0;
+    for (let y = 0; y < h; y++) {
+      if (rows[y] === 0) continue;
+      const f = F[rows[y]];
+      for (let i = y * stride, e = i + stride; i < e; i++) hist[f[i]]++;
+      total += stride;
+    }
+    if (total === 0) return;
+    const t = Math.log2(total + 128);
+    for (let v = 0; v < 256; v++) cost[v] = t - Math.log2(hist[v] + 0.5);
+    let changed = false;
+    for (let y = 0; y < h; y++) {
+      if (rows[y] === 0) continue;
+      let best = Infinity;
+      let bt = rows[y];
+      for (let ft = 1; ft < 5; ft++) {
+        const f = F[ft];
+        let c = 0;
+        for (let i = y * stride, e = i + stride; i < e; i++) c += cost[f[i]];
+        if (c < best) {
+          best = c;
+          bt = ft;
+        }
+      }
+      if (bt !== rows[y]) {
+        rows[y] = bt;
+        changed = true;
+      }
+    }
+    if (!changed) return;
   }
 }
 
@@ -464,7 +510,7 @@ export function squeezePrepared(prep, cfg = {}) {
     rows.fill(0);
     // A row that repeats the row above it, and is not one colour throughout, is all zeros under Up: cheaper
     // than copying the row from a line's distance.
-    if (cfg.exactUp !== false) upRows(form.s, stride, h, rows, cfg.upShare ?? 1);
+    if (cfg.exactUp !== false) upRows(form.s, stride, 1, h, rows, cfg.turns ?? 1);
   } else {
     const bands = cfg.bands ?? [[64, 8], [16, 4], [4, 2]];
     // The filters a band may take: all five at the coarsest level; after it, those the plan already uses and the
@@ -500,7 +546,14 @@ export function squeezePrepared(prep, cfg = {}) {
       tried = [0, 1, 2, 3, 4].filter((t) => top.includes(t) || plan.rows.includes(t) || before.rows.includes(t));
     }
     rows = plan.rows;
-    if (cfg.exactUpAll) upRows(form.s, stride, h, rows, 1);
+    if (cfg.exactUpAll) upRows(form.s, stride, form.bpp, h, rows, cfg.turnsAll ?? 8);
+    if (cfg.entropy && prep.noise > (cfg.entropyAt ?? 0.04)) {
+      const trial = rows.slice();
+      entropyRefine(F, stride, h, trial, cfg.entropy);
+      const z = zsize(assemble(F, trial, stride, 0, h));
+      if (cfg.log) cfg.log('entropy refine zlib ' + z + ' vs ' + plan.size);
+      if (z < plan.size || cfg.entropyForce) rows = trial;
+    }
     size = plan.size;
   }
   const bpp = form.bpp;
@@ -524,27 +577,24 @@ export function squeezePrepared(prep, cfg = {}) {
     mfMs = (d.work - passWork) * MS.unit;
     const passes = (share - used() - d.work * MS.unit) / passMs;
     const grainy = prep.noise > (cfg.grain ?? 0.04);
-    let need = 1;
+    // The ladder, cheapest first: re-splitting rounds (each a pass against the blocks' own statistics); for a
+    // grainy image the second starting point as soon as one round is paid; at the top, a scouting step and a
+    // full step for every block before the rounds.
     let iters = 0;
+    let scout = 0;
     let basin = false;
     let rounds = 0;
-    if (passes >= need + 1) {
-      iters = 1;
-      need += 1;
-    }
-    if (grainy && passes >= need + 2) {
-      basin = true;
-      need += 2;
-    }
-    while (rounds < 2 && passes >= need + 1.25) {
-      rounds++;
-      need += 1.25;
-    }
-    if (!grainy && passes >= need + 2) basin = true;
-    if (cfg.tier !== undefined) [iters, basin, rounds] = cfg.tier;
+    if (grainy) {
+      if (passes >= 6.4) [scout, basin, iters, rounds] = [1, true, 1, passes >= 7.5 ? 3 : 2];
+      else if (passes >= 2) [basin, rounds] = [true, passes >= 4.2 ? 3 : passes >= 3.1 ? 2 : 1];
+      else if (passes >= 1.1) rounds = 1;
+    } else if (passes >= 6.4) [scout, basin, iters, rounds] = [1, true, 1, passes >= 7.5 ? 3 : 2];
+    else rounds = passes >= 4.4 ? 4 : passes >= 3.3 ? 3 : passes >= 2.2 ? 2 : passes >= 1.1 ? 1 : 0;
+    if (cfg.tier !== undefined) [scout, basin, iters, rounds] = cfg.tier;
+    d.scout = scout;
     d.basins = basin ? [[0.5, 8, 6]] : [];
     d.resplit = rounds;
-    tier = '' + iters + (basin ? 'b' : '-') + rounds;
+    tier = '' + scout + iters + (basin ? 'b' : '-') + rounds;
     return iters;
   };
   let idat = d.compress(1, 1, 64);
